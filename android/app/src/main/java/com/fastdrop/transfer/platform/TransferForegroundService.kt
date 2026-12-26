@@ -8,7 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.net.wifi.WifiManager
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.util.Log
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.fastdrop.transfer.FastDropApp
@@ -21,54 +24,78 @@ class TransferForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
+    private val app get() = application as FastDropApp
+    private val main = Handler(Looper.getMainLooper())
+    private val listener: (String?) -> Unit = ::update
+    private val idleStop = Runnable {
+        if (app.foregroundRequests.message == null) finishService()
+    }
+    private var shown: String? = null
+
     override fun onCreate() {
         super.onCreate()
-        ensureChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("极速互传任务运行中"))
+        // Promote first, even if the transfer ended while our start was pending.
+        val text = app.foregroundRequests.message ?: "极速互传任务运行中"
+        try {
+            ensureChannel()
+            startForeground(NOTIFICATION_ID, buildNotification(text))
+            shown = text
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Unable to promote transfer service", e)
+            app.foregroundRequests.failed()
+            app.foregroundUnavailable()
+            stopSelf()
+            return
+        }
+        app.crashLogs?.mark(CrashEvent.SERVICE_PROMOTED)
+        app.foregroundRequests.promoted(listener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val app = application as FastDropApp
-        if (!app.initialized) {
-            releaseLocks()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            ACTION_STOP_USER -> {
-                // User tapped "停止" right in the notification bar
-                app.stopAllActiveForegroundModes()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            ACTION_UPDATE -> {
-                val text = intent.getStringExtra(EXTRA_TEXT) ?: "极速互传任务运行中"
-                if (app.engine.isBusyTransferring.value) {
-                    if (wakeLock?.isHeld != true) { releaseLocks(); acquireLocks() }
-                } else releaseLocks()
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIFICATION_ID, buildNotification(text))
-            }
+        if (!app.initialized || intent?.action == ACTION_STOP_USER) {
+            if (app.initialized) app.stopAllActiveForegroundModes()
+            finishService()
         }
         return START_NOT_STICKY
     }
 
-    override fun onTimeout(startId: Int, fgsType: Int) {
-        val app = application as FastDropApp
-        app.stopAllActiveForegroundModes()
-        if (app.initialized) app.engine.setBanner("系统后台时限已到，已停止，可返回应用续传")
+    private fun update(text: String?) {
+        main.removeCallbacks(idleStop)
+        if (text == null) {
+            // Bridge the gaps between verifying, accepting the first upload and subsequent files.
+            main.postDelayed(idleStop, IDLE_GRACE_MS)
+            return
+        }
+        if (app.initialized && app.engine.isBusyTransferring.value) {
+            if (wakeLock?.isHeld != true) { releaseLocks(); acquireLocks() }
+        } else releaseLocks()
+        if (shown == text) return
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(text))
+            shown = text
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Unable to refresh transfer notification", e)
+        }
+    }
+
+    private fun finishService() {
+        main.removeCallbacks(idleStop)
+        if (!app.foregroundRequests.detach(listener)) return
+        app.crashLogs?.mark(CrashEvent.SERVICE_STOP)
+        releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        app.stopAllActiveForegroundModes()
+        if (app.initialized) app.engine.setBanner("系统后台时限已到，已停止，可返回应用续传")
+        finishService()
+    }
+
     override fun onDestroy() {
+        main.removeCallbacks(idleStop)
+        if (app.foregroundRequests.detach(listener)) app.foregroundUnavailable()
         releaseLocks()
         super.onDestroy()
     }
@@ -145,25 +172,15 @@ class TransferForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "fastdrop_transfer_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val ACTION_UPDATE = "com.fastdrop.UPDATE"
-        private const val ACTION_STOP = "com.fastdrop.STOP"
         private const val ACTION_STOP_USER = "com.fastdrop.STOP_USER"
-        private const val EXTRA_TEXT = "text"
+        private const val TAG = "TransferService"
+        private const val IDLE_GRACE_MS = 1000L
 
-
-        fun startOrUpdate(context: Context, text: String): Boolean {
-            val intent = Intent(context, TransferForegroundService::class.java).apply {
-                action = ACTION_UPDATE
-                putExtra(EXTRA_TEXT, text)
-            }
-            return runCatching { context.startForegroundService(intent) != null }.getOrDefault(false)
-        }
-
-        fun stopIfRunning(context: Context) {
-            val intent = Intent(context, TransferForegroundService::class.java).apply {
-                action = ACTION_STOP
-            }
-            runCatching { context.stopService(intent) }
+        internal fun launch(context: Context): Boolean = try {
+            context.startForegroundService(Intent(context, TransferForegroundService::class.java)) != null
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Unable to start transfer service", e)
+            false
         }
     }
 }

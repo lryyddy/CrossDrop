@@ -181,7 +181,7 @@ fun ReceiveTab(
                             }
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "发送方点「发送页右上角扫码」扫此码，免输 IP 立刻直连",
+                                text = "用另一台手机的「发送」页扫码添加本机。连接后双方都可以发送文件。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

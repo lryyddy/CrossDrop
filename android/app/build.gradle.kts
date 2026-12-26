@@ -24,8 +24,8 @@ android {
         applicationId = "com.fastdrop.transfer"
         minSdk = 29
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.2.7"
+        versionCode = 13
+        versionName = "1.2.10"
         testInstrumentationRunner = "com.fastdrop.transfer.DeviceSmokeRunner"
 
         ndk {

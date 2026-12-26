@@ -22,3 +22,9 @@
 -keep class com.fastdrop.transfer.FastDropApp { *; }
 -keep class com.fastdrop.transfer.MainActivity { *; }
 -keep class com.fastdrop.transfer.platform.TransferForegroundService { *; }
+
+# ML Kit discovers registrars by manifest name and calls getDeclaredConstructor().
+# Keeping only the class name lets R8 full mode discard the no-arg constructor.
+-keep class com.google.mlkit.** implements com.google.firebase.components.ComponentRegistrar {
+    public <init>();
+}

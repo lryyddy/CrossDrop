@@ -1,5 +1,6 @@
 package com.fastdrop.transfer.protocol
 
+import com.fastdrop.transfer.platform.QrCodeUtils
 import org.junit.*
 import org.junit.Assert.*
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
@@ -196,6 +197,41 @@ class TransferTest {
         assertThrows(SSLPeerUnverifiedException::class.java) { c.fetchPeerInfo(peer.ip,peer.port,a.pin) }
         assertTrue(tx.trustedDevices.value.isEmpty())
     }
+    @Test fun windowsQrAddsVerifiedPeerWithoutSendingOrTrusting() {
+        // Wire format emitted by CrossDrop-PC/src/ui.rs, using the loopback test server.
+        val raw = """FASTDROP:{"deviceName":"书房电脑","ip":"${peer.ip}","kind":"LAN_DIRECT","pin":"${b.pin}","port":${peer.port},"streaming":true}"""
+        val code = requireNotNull(QrCodeUtils.decodeDirectPayload(raw))
+        assertEquals("LAN_DIRECT", code.kind)
+        assertEquals("书房电脑", code.deviceName)
+        assertTrue(code.streaming)
+        val result = CompletableFuture<PeerDevice?>()
+        tx.connectManualIp(code.ip, code.port, code.pin) { result.complete(it) }
+        val added = requireNotNull(result.get(10, TimeUnit.SECONDS))
+        assertEquals(b.pin, added.deviceId)
+        assertTrue(added.verifiedByQr)
+        assertTrue(tx.peers.value.any { it.deviceId == b.pin && it.verifiedByQr })
+        assertTrue(tx.trustedDevices.value.isEmpty() && rx.trustedDevices.value.isEmpty())
+        assertTrue(tx.records.value.isEmpty() && rx.records.value.isEmpty())
+        assertNull(rx.pendingOffer.value)
+    }
+
+    @Test fun malformedOrUnrelatedQrCannotStartLanConnection() {
+        val valid = """FASTDROP:{"kind":"LAN_DIRECT","ip":"192.168.5.4","port":53317,"pin":"${b.pin}","deviceName":"PC","streaming":true}"""
+        assertNotNull(QrCodeUtils.decodeDirectPayload(valid))
+        for (invalid in listOf(valid.replace(b.pin, "123456"), valid.replace("53317", "65536"),
+            valid.replace("192.168.5.4", "example.com"), valid.dropLast(1), "https://example.com")) {
+            assertNull(QrCodeUtils.decodeDirectPayload(invalid))
+        }
+    }
+
+    @Test fun hotspotQrKeepsItsOwnConnectionFlow() {
+        val hotspot = QrDirectPayload(ip = "192.168.43.1", ssid = "CrossDrop", password = "demo0123",
+            pin = b.pin, deviceName = "手机", token = randomId(), security = "WPA3")
+        val decoded = QrCodeUtils.decodeDirectPayload(QrCodeUtils.encodeDirectPayload(hotspot))
+        assertEquals("HOTSPOT_DIRECT", decoded?.kind)
+        assertEquals(hotspot, decoded)
+    }
+
     @Test fun upgradeHintsDependOnProtocolNotAppVersion() {
         assertEquals(peer.deviceName, peer.displayNameWithCompatibility())
         for (version in listOf(PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1)) {

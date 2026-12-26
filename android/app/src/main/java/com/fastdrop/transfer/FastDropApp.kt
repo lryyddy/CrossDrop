@@ -16,6 +16,10 @@ import com.fastdrop.transfer.platform.AppSettingsStore
 import com.fastdrop.transfer.platform.HotspotManager
 import com.fastdrop.transfer.platform.InstalledAppsProvider
 import com.fastdrop.transfer.platform.TransferForegroundService
+import com.fastdrop.transfer.platform.ForegroundRequests
+import com.fastdrop.transfer.platform.CrashEvent
+import com.fastdrop.transfer.platform.CrashLogs
+import com.fastdrop.transfer.protocol.ReceivePhase
 import com.fastdrop.transfer.protocol.TransferEngine
 import com.fastdrop.transfer.platform.DeviceIdentity
 import kotlinx.coroutines.*
@@ -26,6 +30,14 @@ import com.fastdrop.transfer.protocol.StandbyPolicy
 import java.util.concurrent.atomic.AtomicBoolean
 
 class FastDropApp : Application() {
+    internal var crashLogs: CrashLogs? = null
+        private set
+
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        // Cover provider and application startup as well as activities and background workers.
+        crashLogs = runCatching { CrashLogs(this).also { it.install() } }.getOrNull()
+    }
 
     lateinit var settingsStore: AppSettingsStore
         private set
@@ -51,6 +63,11 @@ class FastDropApp : Application() {
         private set
     private val signals = Channel<Unit>(Channel.CONFLATED)
     private val stopRequested = AtomicBoolean(false)
+    internal val foregroundRequests = ForegroundRequests {
+        crashLogs?.mark(CrashEvent.SERVICE_REQUEST)
+        TransferForegroundService.launch(this).also { if (!it) crashLogs?.mark(CrashEvent.SERVICE_FAILED) }
+    }
+    private val promotionFailed = AtomicBoolean(false)
     private val policy = StandbyPolicy()
     @Volatile private var status = ""
     @Volatile private var listening = false
@@ -65,7 +82,13 @@ class FastDropApp : Application() {
     private var serviceFailed = false
 
     private fun refresh() { signals.trySend(Unit) }
+    internal fun foregroundUnavailable() {
+        crashLogs?.mark(CrashEvent.SERVICE_FAILED)
+        promotionFailed.set(true)
+        refresh()
+    }
     fun visibilityChanged(active: Boolean) {
+        crashLogs?.mark(if (active) CrashEvent.VISIBLE else CrashEvent.BACKGROUND)
         visible = active
         if (active) seen = true
         refresh()
@@ -76,6 +99,8 @@ class FastDropApp : Application() {
         if (!seen || !initialized) return
         deadline?.cancel()
         deadline = null
+        val failed = promotionFailed.getAndSet(false)
+        if (failed) lastNotice = ""
         if (stopRequested.getAndSet(false)) {
             settingsStore.updateSettings { it.copy(standbyEnabled = false) }
             engine.cancelAllActiveTransfers()
@@ -112,7 +137,9 @@ class FastDropApp : Application() {
             listening = false
         }
         if (!decision.notify || !listening) {
-            if (lastNotice.isNotEmpty()) TransferForegroundService.stopIfRunning(this)
+            if (lastNotice.isNotEmpty()) withContext(Dispatchers.Main.immediate) {
+                foregroundRequests.update(null)
+            }
             lastNotice = ""
             serviceFailed = false
             return
@@ -132,7 +159,7 @@ class FastDropApp : Application() {
         }
         if (serviceFailed && !visible) return
         lastServiceUpdateMs = now
-        if (TransferForegroundService.startOrUpdate(this,msg)) {
+        if (!failed && withContext(Dispatchers.Main.immediate) { foregroundRequests.update(msg) }) {
             lastNotice = msg
             lastLock = busy
             serviceFailed = false
@@ -145,6 +172,7 @@ class FastDropApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        lifecycle.launch { runCatching { crashLogs?.clean() } }
         settingsStore = AppSettingsStore(this)
         fileStorage = AndroidFileStorage(
             context = this,
@@ -187,6 +215,13 @@ class FastDropApp : Application() {
             platform = "Android ${Build.VERSION.RELEASE}",
             fileSink = fileStorage,
             persistenceStore = settingsStore,
+            onReceivePhase = { phase ->
+                crashLogs?.mark(when (phase) {
+                    ReceivePhase.AUTOMATIC -> CrashEvent.OFFER_AUTO
+                    ReceivePhase.CONFIRM -> CrashEvent.OFFER_CONFIRM
+                    ReceivePhase.VERIFY -> CrashEvent.VERIFY
+                })
+            },
             autoClearQueueProvider = { settingsStore.settings.value.autoClearQueueOnSend },
             onForegroundNeededChanged = { needed, summary ->
                 status = if (needed) summary else ""
@@ -208,7 +243,12 @@ class FastDropApp : Application() {
                 catch (_: Exception) { engine.setBanner("服务状态更新失败，请检查网络和后台权限") }
             }
         }
-        lifecycle.launch { engine.isBusyTransferring.collectLatest { refresh() } }
+        lifecycle.launch {
+            engine.isBusyTransferring.collectLatest {
+                crashLogs?.mark(if (it) CrashEvent.BUSY else CrashEvent.IDLE)
+                refresh()
+            }
+        }
         lifecycle.launch { engine.hotspotActive.collectLatest { refresh() } }
         lifecycle.launch {
             engine.webSession.collectLatest { portal ->

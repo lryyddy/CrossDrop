@@ -85,6 +85,8 @@ import com.fastdrop.transfer.ui.InstalledAppsPickerDialog
 import com.fastdrop.transfer.ui.ReceiveTab
 import com.fastdrop.transfer.ui.SendTab
 import com.fastdrop.transfer.ui.SettingsDialog
+import com.fastdrop.transfer.ui.CrashLogEntry
+import com.fastdrop.transfer.platform.CrashEvent
 import com.fastdrop.transfer.ui.WebTransferTab
 import com.fastdrop.transfer.ui.theme.CrossDropTheme
 import kotlinx.coroutines.Dispatchers
@@ -120,6 +122,7 @@ class MainActivity : ComponentActivity() {
                         Text("系统密钥库暂不可用",style = MaterialTheme.typography.titleLarge)
                         Text("请解锁后重试。临时身份仅在本次运行有效，仍使用加密连接，需重新核对设备码。")
                         Button(onClick = { tryKey() }) { Text("重试") }
+                        CrashLogEntry()
                         TextButton(onClick = { tryKey(temporary = true) }) { Text("本次使用临时身份") }
                         TextButton(onClick = { confirm = true }) { Text("重建设备身份") }
                     }
@@ -419,10 +422,15 @@ private fun CrossDropMainScreen(
     }
 
     fun openQrScannerWithPermission() {
+        app.crashLogs?.mark(CrashEvent.SCAN)
         if (ContextCompat.checkSelfPermission(app, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             showQrScanner = true
         } else {
-            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+            try {
+                cameraPermLauncher.launch(Manifest.permission.CAMERA)
+            } catch (_: RuntimeException) {
+                onShowToast("无法请求相机权限，请在系统设置中允许使用相机，或手动输入 IP 连接")
+            }
         }
     }
 

@@ -225,6 +225,7 @@ fun SettingsDialog(
                             onCheckedChange = { v -> onUpdateSettings { it.copy(manualOnly = v) } }
                         )
                     }
+                    item { CrashLogEntry() }
 
                     item {
                         HorizontalDivider()

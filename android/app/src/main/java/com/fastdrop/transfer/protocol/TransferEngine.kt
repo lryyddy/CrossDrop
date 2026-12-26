@@ -10,6 +10,8 @@ import java.util.concurrent.*
 import javax.net.SocketFactory
 import java.io.*
 
+enum class ReceivePhase { AUTOMATIC, CONFIRM, VERIFY }
+
 class TransferEngine(
     private val security: TransportSecurity,
     initialDeviceName: String, val brand: String, val platform: String = "Android",
@@ -18,7 +20,8 @@ class TransferEngine(
     private val onForegroundNeededChanged: (Boolean, String) -> Unit = { _, _ -> },
     private val onTransferFinishedFeedback: (Boolean, String) -> Unit = { _, _ -> },
     private val privateMode: () -> Boolean = { false },
-    private val allowParallel: () -> Boolean = { true }
+    private val allowParallel: () -> Boolean = { true },
+    private val onReceivePhase: (ReceivePhase) -> Unit = {}
 ) : ServerEvents {
     val deviceId = security.pin
     val deviceName = MutableStateFlow(initialDeviceName.take(60))
@@ -289,13 +292,16 @@ class TransferEngine(
         }
         val preview = inspect(initial)
         val automatic = web || (!manualOnly && trustedDevices.value.any { it.deviceId == request.senderId && it.autoReceive })
-        if (!forceDialog && !ask && automatic && preview.fits(files))
+        if (!forceDialog && !ask && automatic && preview.fits(files)) {
+            onReceivePhase(ReceivePhase.AUTOMATIC)
             return ReceiveChoice(files.mapTo(hashSetOf()) { it.id },initial)
+        }
         val answer = CompletableFuture<Pair<ReceiveChoice?, Boolean>>()
         val offer = IncomingTransferOffer(randomId(),request.senderId,request.senderName,request.senderBrand,
             ip,files,request.textBytes,preview,web,ask,::inspect) { choice,trust -> answer.complete(choice to trust) }
         if (!pendingOffer.compareAndSet(null, offer)) return null
         try {
+            onReceivePhase(ReceivePhase.CONFIRM)
             val deadline = System.nanoTime() + 120_000_000_000L
             while (!answer.isDone && System.nanoTime() < deadline) {
                 if (!alive()) return null
@@ -334,6 +340,7 @@ class TransferEngine(
     }
     private var verifications = 0
     @Synchronized override fun verifying(start: Boolean) {
+        if (start) onReceivePhase(ReceivePhase.VERIFY)
         verifications += if (start) 1 else -1
         foreground()
     }
