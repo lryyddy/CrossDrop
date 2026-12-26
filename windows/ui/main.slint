@@ -1,0 +1,369 @@
+import { AboutSlint, LineEdit, TextEdit, CheckBox, ListView, ScrollView, Switch, Palette } from "std-widgets.slint";
+export struct Item {
+    key:string, title:string, desc:string, glyph:string, selected:bool,
+    a:string, b:string, c:string, progress:float, active:bool, error:bool,
+    info:string, full:string, picture:image,
+}
+export global Theme {
+    public function preview-scheme(night:bool){self.scheme=night ? ColorScheme.dark : ColorScheme.light;}
+    in property <bool> hc;
+    in property <color> paper;
+    in property <color> text;
+    in property <color> highlight;
+    in property <color> highlighted;
+    in-out property <ColorScheme> scheme <=> Palette.color-scheme;
+    out property <bool> dark: scheme == ColorScheme.dark;
+    out property <color> bg: hc ? paper : dark ? #171b22 : #fff;
+    out property <color> soft: hc ? paper : dark ? #11151b : #f5f7f9;
+    out property <color> rule: hc ? text : dark ? #323a46 : #dfe4ea;
+    out property <color> ink: hc ? text : dark ? #edf2fa : #18212e;
+    out property <color> dim: hc ? text : dark ? #abb7c8 : #536174;
+    out property <color> blue: hc ? highlight : dark ? #94baff : #235dc7;
+    out property <color> on: hc ? highlighted : dark ? #102443 : #fff;
+    out property <color> accent: hc ? ink : blue;
+    out property <color> tint: hc ? paper : dark ? #213655 : #e8f0ff;
+    out property <color> hover: hc ? paper : dark ? #252c36 : #edf1f5;
+    out property <color> ok: hc ? ink : dark ? #63d6af : #137656;
+    out property <color> warn: hc ? ink : dark ? #ffad91 : #a23e24;
+    in-out property <string> dialog;
+    out property <bool> blocked:dialog!="";
+}
+component Label inherits Text {
+    font-size:14px; color:Theme.ink; overflow:elide; vertical-alignment:center;
+}
+component Hint inherits Label { color:Theme.dim; font-size:13px; }
+component Title inherits Label { font-size:16px; font-weight:600; }
+component Symbol inherits Text {
+    font-family:"Segoe MDL2 Assets"; font-size:17px; color:Theme.accent;
+    vertical-alignment:center; horizontal-alignment:center; accessible-role:none;
+}
+component Rule inherits Rectangle { background:Theme.rule; height:1px; }
+component Action inherits Rectangle {
+    in property <string> label;
+    in property <string> glyph;
+    in property <string> description: label;
+    in property <bool> primary;
+    in property <bool> quiet;
+    in property <bool> inactive;
+    in property <bool> danger;
+    in property <bool> overlay;
+    in property <bool> nav;
+    in property <bool> chosen;
+    in property <bool> neutral;
+    in property <bool> focus-on-open;
+    private property <bool> usable: !inactive && (overlay || !Theme.blocked);
+    private property <bool> highlight: primary && !inactive;
+    private property <bool> focused: keys.has-focus && usable;
+    private property <bool> restore;
+    callback hit();
+    forward-focus:keys;
+    accessible-role:button;
+    accessible-label:description;
+    accessible-enabled:usable;
+    accessible-action-default => { if usable { root.hit(); } }
+    init => { if focus-on-open { keys.focus(); } }
+    changed usable => {
+        if self.usable && self.restore { self.restore=false; keys.focus(); }
+    }
+    min-width:box.min-width; preferred-width:box.preferred-width;
+    horizontal-stretch: nav ? 1 : 0; min-height: nav ? 42px : 34px; preferred-height:nav ? 42px : 34px;vertical-stretch:0;
+    face:=Rectangle {width:parent.width;height:root.nav || root.primary ? parent.height : 34px;y:(parent.height - self.height)/2;
+    border-radius:5px;
+    background: inactive ? Theme.hover : primary ? (t.pressed ? Theme.blue.darker(8%) : t.has-hover ? Theme.blue.brighter(5%) : Theme.blue) : chosen ? Theme.tint : t.has-hover ? Theme.hover : transparent;
+    border-width: focused ? 2px : (Theme.hc || (!primary && !quiet && !nav)) ? 1px : 0px;
+    border-color: focused ? (highlight ? Theme.on : Theme.accent) : chosen ? Theme.accent : Theme.rule;
+    box := HorizontalLayout {
+        padding-left:root.nav ? 13px : root.quiet ? 7px : 11px;padding-right:self.padding-left;
+        spacing:root.nav ? 13px : 7px;alignment:root.nav ? start : center;
+        if root.glyph!="": Symbol {text:root.glyph;font-size:16px;color:txt.color;}
+        txt:= Text {text:root.label;color: root.inactive ? Theme.dim : root.primary ? Theme.on : root.danger ? Theme.warn : root.chosen || (root.quiet && !root.neutral) ? Theme.accent : root.neutral ? Theme.dim : Theme.ink;
+            font-size:14px;font-weight:root.chosen || root.primary ? 600 : 400;vertical-alignment:center;}
+        if root.nav: Rectangle {horizontal-stretch:1;}
+    }
+    }
+    function activate() {
+        if usable {
+            keys.focus();
+            root.hit();
+            if !root.overlay && Theme.blocked { root.restore=true; }
+        }
+    }
+    Tooltip {text:@markdown("\{root.description==root.label ? "" : root.description}");}
+    t:=TouchArea {height:face.height;y:face.y;enabled:root.usable;mouse-cursor:pointer;clicked=>{root.activate();}}
+    keys:=FocusScope {width:0px;enabled:root.usable;
+        key-pressed(e)=>{if e.text==Key.Space || e.text==Key.Return {root.activate();return accept;} return reject;}
+    }
+}
+component Entry inherits Rectangle {
+    in property <Item> item;
+    in property <bool> large;
+    in property <bool> overlay;
+    in property <bool> queue;
+    in property <bool> device;
+    in property <bool> choose;
+    callback hit(int);
+    private property <bool> usable:overlay || !Theme.blocked;
+    private property <bool> restore;
+    changed usable=>{if usable && restore {restore=false;keys.focus();}}
+    height:large ? 86px : device ? 68px : 60px;
+    border-radius:device ? 5px : 0;
+    background:item.selected && !choose ? Theme.tint : area.has-hover ? Theme.hover : transparent;
+    border-width:keys.has-focus && usable ? 2px : 0px;border-color:Theme.accent;
+    accessible-role:button;
+    accessible-label:(item.full=="" ? item.title : item.full)+" "+item.desc+" "+item.info+(item.selected ? " 已选中" : "");
+    accessible-enabled:usable;
+    accessible-action-default=>{if usable {root.hit(0);}}
+    function activate(){if usable {keys.focus();root.hit(0);if !root.overlay && Theme.blocked {root.restore=true;}}}
+    keys:=FocusScope {width:0px;enabled:root.usable;
+        key-pressed(e)=>{if e.text==Key.Space || e.text==Key.Return {root.activate();return accept;}return reject;}
+    }
+    Tooltip {text:@markdown("\{root.item.full}");}
+    area:=TouchArea {enabled:root.usable;mouse-cursor:pointer;clicked=>{root.activate();}}
+    if !device:Rule {y:parent.height - 1px;}
+    HorizontalLayout {padding-left:root.device ? 9px : 5px;padding-right:4px;spacing:9px;
+        Rectangle {width:root.queue ? 50px : 26px;
+            if root.item.picture.width>0:Image {width:parent.width;source:root.item.picture;height:40px;y:(parent.height - self.height)/2;image-fit:contain;}
+            if root.item.picture.width==0:Symbol {text:root.item.glyph;font-size:21px;color:root.item.selected ? Theme.accent : Theme.dim;}
+        }
+        VerticalLayout {spacing:3px;alignment:center;horizontal-stretch:1;
+            Label {text:root.item.title;font-weight:root.device || root.large ? 600 : 400;min-width:20px;horizontal-stretch:1;color:root.item.selected && !root.choose ? Theme.accent : Theme.ink;}
+            Hint {text:root.item.desc;min-width:20px;color:root.item.error ? Theme.warn : Theme.dim;}
+            if root.item.active: Rectangle {height:4px;background:Theme.rule;Rectangle {height:100%;width:parent.width*root.item.progress;background:Theme.blue;}}
+            if root.large && root.item.info!="":Hint {text:root.item.info;min-width:20px;}
+        }
+        if !root.large && root.item.info!="":Hint{text:root.item.info;horizontal-stretch:0;}
+        if root.device && root.item.selected:Symbol {width:21px;text:"\u{e73e}";}
+        if root.item.a!="":Action {label:root.item.a;quiet:true;overlay:root.overlay;hit=>{root.hit(1);}}
+        if root.item.b!="":Action {label:root.item.b;quiet:true;overlay:root.overlay;hit=>{root.hit(2);}}
+        if root.item.c!="":Action {label:root.queue ? "" : root.item.c;glyph:root.queue ? "\u{e711}" : "";description:root.item.c+" "+root.item.title;quiet:true;neutral:root.queue;danger:!root.queue;overlay:root.overlay;hit=>{root.hit(3);}}
+    }
+}
+component Empty inherits Rectangle {
+    in property <string> glyph;
+    in property <string> title;
+    in property <string> subtitle;
+    VerticalLayout {alignment:center;spacing:8px;
+        Symbol{text:root.glyph;color:Theme.dim;font-size:28px;height:41px;}
+        Label{text:root.title;font-weight:600;horizontal-alignment:center;}
+        Hint{text:root.subtitle;wrap:word-wrap;min-width:30px;horizontal-alignment:center;}
+    }
+}
+export component MainWindow inherits Window {
+    title:"极速互传"; preferred-width:1030px;preferred-height:690px;min-width:910px;min-height:590px;
+    default-font-family:"Microsoft YaHei UI";default-font-size:14px;background:Theme.bg;
+    in property <image> mark;icon:mark;
+    in property <image> qr;
+    in property <image> preview;
+    in-out property <int> page:0;
+    in-out property <bool> history;
+    in property <string> name;
+    in property <string> pin;
+    in property <string> address;
+    in property <bool> online;
+    in property <string> directory;
+    in property <string> adapter;
+    in property <string> status;
+    in property <string> summary;
+    in property <string> target;
+    in property <string> running;
+    in property <bool> tray;
+    in property <bool> startup;
+    in property <bool> ask-dir;
+    in property <[Item]> devices;
+    in property <[Item]> queue;
+    in property <[Item]> records;
+    in property <[Item]> trusted;
+    in property <[Item]> options;
+    in-out property <string> modal <=> Theme.dialog;
+    in property <string> heading;
+    in property <string> body;
+    in property <string> path-label;
+    in property <string> confirm;
+    in-out property <string> input;
+    in-out property <bool> remember;
+    in property <bool> dragging;
+    callback act(string,string,int);
+    callback ok();
+    in property <string> target-info;
+    in property <string> target-full;
+    in property <string> full-dir;
+    in property <string> full-path;
+    in property <int> selected-count;
+    in property <string> space-status;
+    in property <bool> space-ready;
+    in property <string> selection;
+    in property <bool> receiving;
+    in property <string> search-state;
+    in property <string> version;
+    in-out property <int> first-row;
+    in-out property <int> visible-rows:10;
+    private property <bool> compact:self.width < 980px || self.height < 645px;
+    private property <length> gap:compact ? 14px : 22px;
+    HorizontalLayout {x:0px;y:0px;width:root.width;height:root.height;
+        Rectangle {width:root.compact ? 162px : 182px;background:Theme.soft;
+            VerticalLayout {padding-left:12px;padding-right:12px;padding-top:22px;padding-bottom:17px;spacing:5px;
+                HorizontalLayout {height:34px;spacing:10px;padding-left:7px;
+                    Image {source:root.mark;width:32px;height:32px;}
+                    Title {text:"极速互传";font-size:17px;}
+                }
+                Rectangle {height:21px;}
+                for n[i] in [{t:"发送",g:"\u{e724}"},{t:"接收",g:"\u{e896}"},{t:"传输记录",g:"\u{e9f9}"},{t:"设置",g:"\u{e713}"}]:Action {
+                    nav:true;chosen:root.page==i;label:n.t;glyph:n.g;hit=>{root.page=i;root.history=false;}
+                }
+                Rectangle {}
+                if root.running!="":Action {label:root.running;quiet:true;hit=>{root.page=2;root.history=false;}}
+                Rule {}
+                HorizontalLayout {padding-left:5px;height:36px;spacing:7px;
+                    Rectangle {width:8px;Rectangle{y:(parent.height - self.height)/2;height:8px;border-radius:4px;background:root.online ? Theme.ok : Theme.warn;}}
+                    Label {text:root.name;min-width:20px;font-weight:600;}
+                }
+                Hint {text:"  设备码   "+root.pin;height:19px;}
+                Hint {text:"  "+root.address;height:20px;font-size:root.compact ? 12px : 13px;min-width:20px;}
+            }
+        }
+        Rectangle {width:1px;background:Theme.rule;}
+        VerticalLayout {
+            HorizontalLayout {padding-left:root.gap;padding-right:root.gap;height:root.compact ? 59px : 74px;spacing:9px;
+                Title {text:root.page==0 ? "发送文件" : root.page==1 ? "接收" : root.page==2 ? "传输记录" : "设置";font-size:22px;}
+                Rectangle {}
+                if root.page==0:Action {label:"手动连接";glyph:"\u{e71b}";quiet:true;neutral:true;hit=>{root.act("connect","",0);}}
+                if root.page==0:Action {label:"连接二维码";glyph:"\u{ed14}";hit=>{root.page=1;}}
+                if root.page==1:Action {label:"打开收件目录";glyph:"\u{e838}";hit=>{root.act("inbox","",0);}}
+                if root.page==2:Action {label:root.history ? "当前任务" : "历史记录";glyph:"\u{e81c}";hit=>{root.history=!root.history;}}
+                if root.page==2:Action {label:root.history ? "清空历史" : "清除已结束";hit=>{root.act("clear","",0);}}
+                if root.page==3:Action {label:"关于";quiet:true;hit=>{root.act("about","",0);}}
+                if root.page==3:Action {label:"开源许可";quiet:true;hit=>{root.act("licenses","",0);}}
+                if root.page==3:Action {label:"退出程序";hit=>{root.act("exit","",0);}}
+            }
+            Rule {}
+            if root.page==0:HorizontalLayout {
+                VerticalLayout {padding-left:root.gap;padding-right:root.gap;padding-bottom:16px;horizontal-stretch:64;
+                    HorizontalLayout {height:root.compact ? 52px : 62px;spacing:8px;
+                        Action {label:"选文件";glyph:"\u{e710}";hit=>{root.act("file","",0);}}
+                        Action {label:"选文件夹";glyph:"\u{e838}";hit=>{root.act("folder","",0);}}
+                        Action {label:"文本";glyph:"\u{e8d2}";hit=>{root.act("text","",0);}}
+                        Hint {text:"Ctrl + V  粘贴";min-width:0px;horizontal-alignment:right;}
+                    }
+                    HorizontalLayout {height:42px;
+                        Title {text:root.summary;horizontal-stretch:1;min-width:10px;}
+                        if root.queue.length>0:Action {label:"清空";quiet:true;neutral:true;hit=>{root.act("empty","",0);}}
+                    }
+                    if root.queue.length==0:Empty {glyph:"\u{e898}";title:"拖入文件或文件夹";subtitle:"Ctrl + V 粘贴截图、文件或文字";}
+                    if root.queue.length>0: ListView {
+                        changed content-y=>{root.first-row=max(0,floor(-self.content-y / 60px));}
+                        changed visible-height=>{root.visible-rows=ceil(self.visible-height / 60px)+1;}
+                        init=>{root.first-row=0;}
+                        for data in root.queue: Entry {item:data;queue:true;hit(n)=>{root.act("queue",data.key,n);}}
+                    }
+                    if root.queue.length>0:Rectangle {height:42px;border-color:Theme.rule;border-width:1px;border-radius:5px;
+                        Hint {horizontal-alignment:center;text:"拖入文件或文件夹，或按 Ctrl + V 粘贴";}
+                    }
+                }
+                Rectangle {width:1px;background:Theme.rule;}
+                VerticalLayout {width:clamp((root.width - 182px)*0.36,270px,370px);padding-left:root.gap;padding-right:root.gap;padding-bottom:16px;
+                    HorizontalLayout {height:root.compact ? 52px : 62px;
+                        Title {horizontal-stretch:1;text:"附近设备   "+root.devices.length;}
+                        Action {label:"刷新";glyph:"\u{e72c}";quiet:true;hit=>{root.act("refresh","",0);}}
+                    }
+                    if root.devices.length==0:Empty {glyph:"\u{e701}";title:root.online ? root.search-state : "未连接局域网";subtitle:root.online ? "请在同一网络的设备上打开极速互传" : "请连接 Wi-Fi 或以太网";}
+                    if root.devices.length>0:ListView {for data in root.devices:Entry{item:data;device:true;hit(n)=>{root.act("device",data.key,n);}}}
+                    Action {label:"找不到设备？检查网络";quiet:true;hit=>{root.act("diag","",0);}}
+                    Rectangle {height:10px;}
+                    Rule {}
+                    if root.target!="":Hint {text:root.target-info;height:40px;Tooltip{text:@markdown("\{root.target-full}");}min-width:10px;horizontal-alignment:center;}
+                    if root.target=="":Rectangle{height:14px;}
+                    Action {primary:true;height:42px;horizontal-stretch:1;inactive:root.target=="" || root.queue.length==0;
+                        glyph:"\u{e724}";label:root.target=="" ? "请选择设备" : "发送至 "+root.target;
+                        description:"发送至 "+root.target-full;hit=>{root.act("send","",0);}}
+                }
+            }
+            if root.page==1:HorizontalLayout {padding:root.gap;spacing:root.gap;
+                VerticalLayout {width:root.compact ? 260px : 300px;alignment:center;spacing:12px;
+                    Title {text:"手机扫码连接";horizontal-alignment:center;}
+                    if root.online:Rectangle{height:214px;Rectangle{background:white;width:214px;x:(parent.width - self.width)/2;Image{width:parent.width;height:parent.height;source:root.qr;image-fit:contain;image-rendering:pixelated;}}}
+                    if !root.online:Empty{height:214px;glyph:"\u{e701}";title:"等待网络连接";subtitle:"连接局域网后显示二维码";}
+                    Title {text:root.pin;horizontal-alignment:center;font-size:23px;letter-spacing:1px;}
+                    Hint {text:"本机设备码";horizontal-alignment:center;}
+                    Hint {text:root.address;horizontal-alignment:center;}
+                }
+                Rectangle {width:1px;background:Theme.rule;}
+                VerticalLayout {spacing:9px;
+                    HorizontalLayout {height:40px;
+                        Title{horizontal-stretch:1;text:"收件目录";}
+                        Action{label:"恢复默认";quiet:true;neutral:true;hit=>{root.act("default-dir","",0);}}
+                        Action{label:"更改目录";quiet:true;hit=>{root.act("dir","",0);}}
+                    }
+                    Label{Tooltip{text:@markdown("\{root.full-dir}");}text:root.directory;min-width:10px;height:34px;}
+                    Rule {}
+                    Title{text:"信任设备";height:34px;}
+                    Hint{text:"开启自动接收后，将跳过收件确认。";height:24px;}
+                    if root.trusted.length==0:Empty{glyph:"\u{e72e}";title:"暂无信任设备";subtitle:"首次收发时可选择信任";}
+                    if root.trusted.length>0:ListView {for data in root.trusted:Entry {item:data;hit(n)=>{root.act("trust",data.key,n);}}}
+                }
+            }
+            if root.page==2:VerticalLayout {padding-left:root.gap;padding-right:root.gap;padding-bottom:10px;
+                Title{text:root.history ? "已完成的传输" : "本次运行";height:54px;}
+                if root.records.length==0:Empty{title:"还没有传输记录";subtitle:"收到的文件和文本会出现在这里";glyph:"\u{e9f9}";}
+                if root.records.length>0:ListView {for data in root.records: Entry{item:data;large:true;hit(n)=>{root.act("record",data.key,n);}}}
+            }
+            if root.page==3:VerticalLayout {padding-left:root.gap;padding-right:root.gap;padding-top:12px;padding-bottom:12px;
+                Title {text:"本机与网络";height:46px;}
+                HorizontalLayout {vertical-stretch:1;spacing:14px;Label{text:"本机名称";}Label{text:root.name;horizontal-alignment:right;min-width:20px;horizontal-stretch:1;}Action{label:"编辑";quiet:true;hit=>{root.act("rename","",0);}}}
+                Rule {}
+                HorizontalLayout {vertical-stretch:1;spacing:14px;Label{text:"连接网卡";}Label{text:root.adapter;horizontal-alignment:right;min-width:20px;horizontal-stretch:1;}Action{label:"切换";quiet:true;hit=>{root.act("adapter","",0);}}}
+                Rule {}
+                HorizontalLayout {vertical-stretch:1;VerticalLayout{horizontal-stretch:1;alignment:center;Label{text:"连接诊断";}Hint{text:"手动连接手机热点后可刷新设备或输入 IP。仅读取防火墙规则。";wrap:word-wrap;}}
+                    Action{label:"检测防火墙";hit=>{root.act("diag","",0);}}}
+                Rule {}
+                Title {text:"偏好设置";height:56px;}
+                HorizontalLayout {vertical-stretch:1;Label{text:"每批接收都确认保存位置";}Switch {enabled:root.modal=="";accessible-label:"每批接收都确认保存位置";checked:root.ask-dir;toggled=>{root.act("ask","",0);}}}
+                Rule {}
+                HorizontalLayout {vertical-stretch:1;Label{text:"关闭窗口时最小化到系统托盘";}Switch {enabled:root.modal=="";accessible-label:"关闭窗口时最小化到系统托盘";checked:root.tray;toggled=>{root.act("tray","",0);}}}
+                Rule {}
+                HorizontalLayout {vertical-stretch:1;Label{text:"登录 Windows 后自动启动到托盘";}Switch {enabled:root.modal=="";accessible-label:"登录 Windows 后自动启动到托盘";checked:root.startup;toggled=>{root.act("startup","",0);}}}
+                Hint{text:"仅开启自启动时写入当前用户注册表，关闭后移除。";height:26px;}
+                Hint{text:"极速互传  v"+root.version+"  ·  Windows x64   /   Built with Slint";height:32px;}
+            }
+            Rule{}
+            Rectangle{height:35px;background:Theme.soft;HorizontalLayout{padding-left:root.gap;padding-right:root.gap;spacing:9px;
+                Symbol {text:root.online ? "\u{e701}" : "\u{e7ba}";color:root.online ? Theme.ok : Theme.warn;font-size:14px;}
+                Hint{text:root.status;min-width:20px;horizontal-stretch:1;Tooltip{text:@markdown("\{root.status}");}}
+            }}
+        }
+    }
+    if root.dragging && root.modal=="":Rectangle {background:Theme.tint;border-width:3px;border-color:Theme.accent;
+        Title{text:"松开即可添加";horizontal-alignment:center;color:Theme.accent;}}
+    if root.modal!="":Rectangle {background:#10192875;TouchArea{}
+        Rectangle {width:root.modal=="incoming" || root.modal=="preview" ? 612px : 518px;
+            height:min(parent.height - 28px,root.modal=="incoming" ? 540px : root.modal=="preview" ? 510px : root.modal=="editor" || root.modal=="view" || root.modal=="options" ? 420px : root.modal=="message" ? 282px : 308px);
+            x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
+            background:Theme.bg;border-color:Theme.rule;border-width:1px;border-radius:8px;
+            VerticalLayout {padding:22px;spacing:10px;
+                Title{text:root.heading;font-size:20px;height:32px;}
+                if root.modal=="message":ScrollView{horizontal-scrollbar-policy:always-off;VerticalLayout{alignment:start;Label{text:root.body;wrap:word-wrap;min-width:5px;vertical-alignment:top;}}}
+                if root.modal!="message":Label{text:root.body;wrap:word-wrap;min-height:24px;min-width:20px;vertical-stretch:0;}
+                if root.modal=="about":AboutSlint{height:116px;}
+                if root.modal=="input":LineEdit{text<=>root.input;init=>{self.focus();}accepted=>{root.ok();}}
+                if root.modal=="editor"||root.modal=="view":TextEdit{text<=>root.input;init=>{self.focus();}read-only:root.modal=="view";wrap:word-wrap;vertical-stretch:1;}
+                if root.modal=="preview":Image {source:root.preview;image-fit:contain;vertical-stretch:1;}
+                if root.modal=="incoming":HorizontalLayout{height:34px;
+                    Hint{text:root.path-label;horizontal-stretch:1;min-width:20px;Tooltip{text:@markdown("\{root.full-path}");}}
+                    Action{overlay:true;label:"本批换目录";quiet:true;hit=>{root.act("change","",0);}}
+                }
+                if root.modal=="incoming":Hint{height:21px;text:root.space-status;color:root.space-ready ? Theme.dim : Theme.warn;min-width:10px;}
+                if root.modal=="incoming":HorizontalLayout{height:34px;
+                    Title{text:root.selection;horizontal-stretch:1;min-width:20px;}
+                    Action{overlay:true;label:root.selected-count==root.options.length ? "取消全选" : "全选";quiet:true;hit=>{root.act("all","",0);}}
+                }
+                if root.modal=="incoming"||root.modal=="options":ListView {for data in root.options:Entry{item:data;overlay:true;choose:root.modal=="incoming";hit(n)=>{root.act("option",data.key,n);}}}
+                if root.modal=="pair"||root.modal=="incoming":CheckBox{text:"信任此设备，下次发送时免核对";checked<=>root.remember;}
+                if root.receiving:Hint{text:"自动接收仍需单独开启。";height:19px;}
+                if root.modal=="pair"||root.modal=="input"||root.modal=="about":Rectangle{}
+                HorizontalLayout{alignment:end;height:36px;spacing:12px;
+                    Action {overlay:true;focus-on-open:root.modal!="editor" && root.modal!="view" && root.modal!="input" && root.modal!="preview";label:root.receiving ? "拒绝" : root.confirm=="" ? "关闭" : "取消";hit=>{root.act("dismiss","",0);}}
+                    if root.confirm!="":Action {overlay:true;primary:true;focus-on-open:root.modal=="preview";inactive:root.modal=="incoming" && (root.selected-count==0 || !root.space-ready);label:root.confirm;hit=>{root.ok();}}
+                }
+            }
+        }
+    }
+}

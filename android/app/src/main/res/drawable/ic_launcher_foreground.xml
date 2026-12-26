@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Dual transfer arrows icon -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,42 L66,42 L58,34 L63,29 L80,46 L63,63 L58,58 L66,50 L34,50 Z" />
+    <path
+        android:fillColor="#BBD7FF"
+        android:pathData="M74,66 L42,66 L50,74 L45,79 L28,62 L45,45 L50,50 L42,58 L74,58 Z" />
+</vector>

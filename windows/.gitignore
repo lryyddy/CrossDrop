@@ -1,0 +1,10 @@
+/target/
+/data/
+/Data/
+/Received/
+/收到的文件/
+/build-stage/
+*.log
+*.exe
+*.zip
+*.pdb
