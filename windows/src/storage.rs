@@ -181,7 +181,8 @@ pub fn scan(paths: Vec<PathBuf>, cached: bool) -> Result<Vec<Source>> {
             .to_lowercase()
             .as_str()
         {
-            "jpg" | "jpeg" => "image/jpeg",
+            "jpg" | "jpeg" | "jfif" => "image/jpeg",
+            "bmp" => "image/bmp",
             "png" => "image/png",
             "webp" => "image/webp",
             "gif" => "image/gif",
@@ -215,6 +216,29 @@ pub fn scan(paths: Vec<PathBuf>, cached: bool) -> Result<Vec<Source>> {
     }
     ensure!(!list.is_empty(), "目录中没有文件");
     Ok(list)
+}
+// Re-queue a specific regular file, never a directory that has replaced it.
+pub fn from_record(record: &engine::Record) -> Result<Vec<Source>> {
+    ensure!(
+        record.text.is_none() && !record.path.as_os_str().is_empty(),
+        "没有可用的本地文件"
+    );
+    let path = &record.path;
+    let meta = fs::symlink_metadata(path).context("原文件已移动、删除或缓存已清理")?;
+    ensure!(
+        plain(&meta) && meta.is_file(),
+        "原路径已变化，请重新选择文件"
+    );
+    ensure!(
+        meta.len() == record.size,
+        "文件大小已变化，请核对后重新选择"
+    );
+    let files = scan(vec![path.clone()], false)?;
+    ensure!(
+        files.len() == 1 && files[0].path == *path && files[0].meta.size == record.size,
+        "文件已变化，请核对后重新选择"
+    );
+    Ok(files)
 }
 fn block(
     input: &mut impl Read,

@@ -262,6 +262,34 @@ class ReceiveFolderTest {
         return f to File(pipe.pending().single().uri)
     }
 
+    @Test fun transientProviderFailuresCannotOverwriteOrForgetAVerifiedPrefix() {
+        val (f,path) = interruptAt(2)
+        val m = f.streamingMeta()
+        val start = 2L * BLOCK_SIZE
+        val outage = FilePipeline(object : PlatformFileSink by LocalSink() {
+            override fun canResume(uri: String,position: Long): Boolean = throw IOException("offline")
+        })
+        assertThrows(IOException::class.java) { outage.offset(peer,m) }
+        val denied = FilePipeline(object : PlatformFileSink by LocalSink() {
+            override fun readSaved(uri: String): InputStream = throw SecurityException("temporarily unavailable")
+        })
+        assertThrows(SecurityException::class.java) { denied.offset(peer,m) }
+        val locked = FilePipeline(object : PlatformFileSink by LocalSink() {
+            override fun reopen(meta: FileMeta,uri: String,position: Long): SavedFileHandle? = null
+        })
+        assertEquals(start,locked.offset(peer,m))
+        assertThrows(IllegalStateException::class.java) {
+            locked.receive(frames(f,start).inputStream(),peer,m,start,Work("rx"))
+        }
+        assertThrows(IllegalStateException::class.java) {
+            locked.receive(ByteArrayInputStream(byteArrayOf()),peer,m,0,Work("rx"))
+        }
+        assertTrue(path.exists())
+        assertEquals(start,pipe.offset(peer,m))
+        val saved = pipe.receive(frames(f,start).inputStream(),peer,m,start,Work("rx"))
+        assertArrayEquals(f.openStream().readBytes(),File(saved.uri!!).readBytes())
+    }
+
     @Test fun earlierDamageResumesAtFirstInvalidBlockAcrossRestart() {
         val (f,path) = interruptAt(3)
         val m = f.streamingMeta()

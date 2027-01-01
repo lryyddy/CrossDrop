@@ -1,5 +1,11 @@
 package com.fastdrop.transfer.ui
 
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Checkbox
+import com.fastdrop.transfer.protocol.PROTOCOL_VERSION
+import com.fastdrop.transfer.protocol.shortPin
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -7,7 +13,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -37,7 +42,6 @@ import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.WifiTethering
-import androidx.compose.material3.AlertDialog
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -91,19 +95,25 @@ fun SendTab(
     onSendFilesToPeer: (PeerDevice) -> Unit,
     onSendTextToPeer: (PeerDevice, String) -> Unit,
     onJumpHotspotDirect: () -> Unit,
-    onJumpWebTransfer: () -> Unit
+    onJumpWebTransfer: () -> Unit,
+    chosen: Set<String>? = null,
+    onChoose: (Set<String>?) -> Unit = {},
+    onSendMany: (List<PeerDevice>, String?) -> Unit = { _, _ -> }
 ) {
-    var manage by remember { mutableStateOf(false) }
+    var manage by rememberSaveable { mutableStateOf(false) }
+    var preview by rememberSaveable { mutableStateOf<String?>(null) }
+    val selected = peers.filter { it.deviceId in chosen.orEmpty() && it.protocolVersion == PROTOCOL_VERSION }
+    val ready = selected.isNotEmpty() && selected.size == chosen?.size
     if (manage && queuedFiles.isNotEmpty()) {
         val groups = remember(queuedFiles) { queuedFiles.groupBy { it.folder.ifBlank { "单独添加" } } }
-        AlertDialog(onDismissRequest = { manage = false },
+        FoldAlertDialog(onDismissRequest = { manage = false },
             title = { Text("待发文件 · ${queuedFiles.size} 项") },
             text = {
                 LazyColumn(Modifier.heightIn(max = 410.dp)) {
                     groups.forEach { (folder,itemsInFolder) ->
                         item { Text("$folder · ${itemsInFolder.size} 项 · ${formatBytes(itemsInFolder.sumOf { it.size })}",
                             style = MaterialTheme.typography.labelLarge,modifier = Modifier.padding(vertical = 8.dp)) }
-                        items(itemsInFolder,key = { it.id }) { f -> QueuedFileRow(f) {
+                        items(itemsInFolder,key = { it.id }) { f -> QueuedFileRow(f, { preview = f.id }) {
                             if (queuedFiles.size == 1) manage = false
                             onRemoveFile(f.id)
                         } }
@@ -111,14 +121,37 @@ fun SendTab(
                 }
             },confirmButton = { TextButton(onClick = { manage = false }) { Text("完成") } })
     }
-    var showManualDialog by remember { mutableStateOf(false) }
-    var showTextComposer by remember { mutableStateOf(false) }
+    preview?.let { id ->
+        val photos = remember(queuedFiles) { queuedFiles.filter { it.isPhoto } }
+        val index = photos.indexOfFirst { it.id == id }
+        if (index >= 0) PhotoDialog(photos[index], index, photos.size,
+            move = { preview = photos.getOrNull(it)?.id },
+            close = { preview = null },
+            remove = {
+                preview = (photos.getOrNull(index + 1) ?: photos.getOrNull(index - 1))?.id
+                if (queuedFiles.size == 1) manage = false
+                onRemoveFile(id)
+            })
+        else androidx.compose.runtime.LaunchedEffect(id) { preview = null }
+    }
+    var showManualDialog by rememberSaveable { mutableStateOf(false) }
+    var showTextComposer by rememberSaveable { mutableStateOf(false) }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
+    TransferPanes(firstFraction = .49f, primaryCount = { expanded ->
+        if (queuedFiles.size <= 5) 1 + queuedFiles.size
+        else 2 + if (expanded) queuedFiles.size else 0
+    }, locate = { key, expanded ->
+        when {
+            key.startsWith("file:") -> {
+                val index = queuedFiles.indexOfFirst { it.id == key.removePrefix("file:") }
+                if (index < 0 || (!expanded && queuedFiles.size > 5)) 1
+                else index + if (queuedFiles.size > 5) 2 else 1
+            }
+            key.startsWith("right:peer:") ->
+                1 + peers.indexOfFirst { it.deviceId == key.removePrefix("right:peer:") }
+            else -> null
+        }
+    }, primary = { expandQueue ->
         // Quick selection card
         item {
             Card(
@@ -198,7 +231,8 @@ fun SendTab(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "待发文本 / 链接（点下方设备「发文本」即达）",
+                                    text = "待发文本 / 链接",
+                                modifier = Modifier.weight(1f),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -214,7 +248,7 @@ fun SendTab(
                                     if (pendingTextDraft.isNotBlank()) {
                                         IconButton(
                                             onClick = { onPendingTextChange(""); showTextComposer = false },
-                                            modifier = Modifier.size(28.dp)
+                                            modifier = Modifier.size(48.dp)
                                         ) {
                                             Icon(Icons.Default.Close, contentDescription = "清除文本", modifier = Modifier.size(16.dp))
                                         }
@@ -256,6 +290,7 @@ fun SendTab(
                         ) {
                             OutlinedButton(
                                 onClick = onJumpHotspotDirect,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(10.dp)
                             ) {
@@ -265,6 +300,7 @@ fun SendTab(
                             }
                             OutlinedButton(
                                 onClick = onJumpWebTransfer,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(10.dp)
                             ) {
@@ -282,44 +318,70 @@ fun SendTab(
             item { OutlinedButton(onClick = { manage = true },modifier = Modifier.fillMaxWidth()) {
                 Text("查看或移除待发文件（${queuedFiles.size} 项）")
             } }
-        } else items(queuedFiles, key = { it.id }) { file ->
-            QueuedFileRow(file = file, onRemove = { onRemoveFile(file.id) })
         }
+        if (queuedFiles.size <= 5 || expandQueue) items(queuedFiles, key = { "file:${it.id}" }) { file ->
+            QueuedFileRow(file = file, onPreview = { preview = file.id }, onRemove = { onRemoveFile(file.id) })
+        }
+    }) {
         // Nearby peers section
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "附近设备",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = if (localIp != null) "同一局域网自动发现" else "未检测到 Wi-Fi，可使用「无网直连」",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+        item(key = "right:peers") {
+            Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "附近设备",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (localIp != null) "同一局域网自动发现" else "未检测到 Wi-Fi，可使用「无网直连」",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Row {
+                        IconButton(onClick = onScanPeerQr) {
+                            Icon(Icons.Default.QrCodeScanner, contentDescription = "扫码直连设备")
+                        }
+                        IconButton(onClick = { showManualDialog = true }) {
+                            Icon(Icons.Default.AddLink, contentDescription = "手动输入 IP")
+                        }
+                        IconButton(onClick = onRefreshPeers) {
+                            Icon(Icons.Default.Refresh, contentDescription = "刷新附近设备")
+                        }
+                    }
                 }
-                Row {
-                    IconButton(onClick = onScanPeerQr) {
-                        Icon(Icons.Default.QrCodeScanner, contentDescription = "扫码直连设备")
+                if (peers.isNotEmpty() || chosen != null) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { onChoose(if (chosen == null) emptySet() else null) }) {
+                            Text(if (chosen == null) "多选设备" else "取消多选")
+                        }
+                        if (chosen != null) {
+                            Text("已选 ${chosen.size} 台", modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.labelMedium)
+                            if (chosen.isNotEmpty()) TextButton(onClick = { onChoose(emptySet()) }) { Text("清空") }
+                        }
                     }
-                    IconButton(onClick = { showManualDialog = true }) {
-                        Icon(Icons.Default.AddLink, contentDescription = "手动输入 IP")
-                    }
-                    IconButton(onClick = onRefreshPeers) {
-                        Icon(Icons.Default.Refresh, contentDescription = "刷新附近设备")
+                    if (chosen != null) {
+                        if (selected.size != chosen.size) Text("有设备已离线，请等待重新连接或清空重选",
+                            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(enabled = ready && queuedFiles.isNotEmpty(),
+                                onClick = { onSendMany(selected, null) }) { Text("发文件") }
+                            if (pendingTextDraft.isNotBlank()) OutlinedButton(enabled = ready,
+                                onClick = { onSendMany(selected, pendingTextDraft) }) { Text("发文字") }
+                        }
                     }
                 }
             }
         }
 
         if (peers.isEmpty()) {
-            item {
+            item(key = "right:empty") {
                 Card(
                     shape = RoundedCornerShape(12.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -363,8 +425,23 @@ fun SendTab(
                 }
             }
         } else {
-            items(peers, key = { it.deviceId }) { peer ->
-                PeerDeviceCard(
+            items(peers, key = { "right:peer:${it.deviceId}" }) { peer ->
+                if (chosen != null) {
+                    val checked = peer.deviceId in chosen
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                        .background(if (checked) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface)
+                        .toggleable(checked, enabled = checked || peer.protocolVersion == PROTOCOL_VERSION,
+                            onValueChange = { onChoose(if (it) chosen + peer.deviceId else chosen - peer.deviceId) })
+                        .padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked, onCheckedChange = null)
+                        Column(Modifier.weight(1f).padding(start = 14.dp)) {
+                            Text(peer.displayNameWithCompatibility(), fontWeight = FontWeight.SemiBold, maxLines = 2)
+                            Text("${peer.ip} · ${peer.deviceId.shortPin()}" +
+                                if (peer.deviceId in trustedDeviceIds) " · 已信任" else "",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                } else PeerDeviceCard(
                     peer = peer,
                     isTrusted = trustedDeviceIds.contains(peer.deviceId),
                     canSendFiles = queuedFiles.isNotEmpty(),
@@ -415,6 +492,7 @@ private fun QuickPickTile(
 @Composable
 private fun QueuedFileRow(
     file: SendableFile,
+    onPreview: () -> Unit,
     onRemove: () -> Unit
 ) {
     val icon = when {
@@ -429,10 +507,12 @@ private fun QueuedFileRow(
             .padding(vertical = 4.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+            .then(if (file.isPhoto) Modifier.clickable(onClickLabel = "预览图片", onClick = onPreview) else Modifier)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+        if (file.isPhoto) PhotoThumb(file)
+        else Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
         Spacer(modifier = Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -477,55 +557,10 @@ private fun PeerDeviceCard(
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (peer.platform.contains("Windows", ignoreCase = true)) {
-                            Icons.Default.Computer
-                        } else {
-                            Icons.Default.PhoneAndroid
-                        },
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = peer.displayNameWithCompatibility(),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        if (isTrusted) {
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Icon(
-                                Icons.Default.VerifiedUser,
-                                contentDescription = "已信任",
-                                tint = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-                    Text(
-                        text = "${peer.brand} · ${peer.ip}:${peer.port}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth().padding(14.dp)) {
+            val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+            val stackActions = maxWidth < (if (canSendText) 334.dp else 248.dp) * maxOf(scale, 1f)
+            val actions: @Composable () -> Unit = {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (canSendText) {
                         FilledTonalButton(
@@ -548,6 +583,61 @@ private fun PeerDeviceCard(
                     }
                 }
             }
+            Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (peer.platform.contains("Windows", ignoreCase = true)) {
+                                Icons.Default.Computer
+                            } else {
+                                Icons.Default.PhoneAndroid
+                            },
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = peer.displayNameWithCompatibility(),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (isTrusted) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Icon(
+                                    Icons.Default.VerifiedUser,
+                                    contentDescription = "已信任",
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = "${peer.brand} · ${peer.ip}:${peer.port}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (!stackActions) actions()
+                }
+                if (stackActions) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { actions() }
+                }
+            }
         }
     }
 }
@@ -557,10 +647,10 @@ private fun ManualIpDialog(
     onConfirm: (String, Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var ip by remember { mutableStateOf("192.168.") }
-    var portText by remember { mutableStateOf(DEFAULT_HTTP_PORT.toString()) }
+    var ip by rememberSaveable { mutableStateOf("192.168.") }
+    var portText by rememberSaveable { mutableStateOf(DEFAULT_HTTP_PORT.toString()) }
 
-    AlertDialog(
+    FoldAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("手动添加局域网设备") },
         text = {
@@ -571,14 +661,14 @@ private fun ManualIpDialog(
                 )
                 OutlinedTextField(
                     value = ip,
-                    onValueChange = { ip = it },
+                    onValueChange = { ip = it.take(64) },
                     label = { Text("对方 IP 地址") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = portText,
-                    onValueChange = { portText = it.filter { c -> c.isDigit() } },
+                    onValueChange = { portText = it.take(5).filter { c -> c.isDigit() } },
                     label = { Text("端口") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()

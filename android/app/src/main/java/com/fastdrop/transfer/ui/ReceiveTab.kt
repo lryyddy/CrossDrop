@@ -1,6 +1,9 @@
 package com.fastdrop.transfer.ui
 
-import androidx.compose.foundation.Image
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -8,13 +11,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -49,7 +50,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -86,11 +86,14 @@ fun ReceiveTab(
     onCancelAll: () -> Unit,
     onRetryRecord: (String) -> Unit,
     onDeleteRecord: (String) -> Unit,
-    onClearCompleted: () -> Unit
+    onClearCompleted: () -> Unit,
+    summary: com.fastdrop.transfer.protocol.TransferSummary = com.fastdrop.transfer.protocol.TransferSummary.from(records),
+    onRequeue: (TransferRecord) -> Unit = {}
 ) {
-    var showLanQr by remember { mutableStateOf(false) }
+    var qrPreference by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    val showLanQr = qrPreference ?: expandedWindow
 
-    val lanQrBitmap = remember(showLanQr, localIp, port, deviceName, pin) {
+    val qrData = remember(showLanQr, localIp, port, deviceName, pin) {
         if (showLanQr && !localIp.isNullOrBlank()) {
             val payload = QrDirectPayload(
                 kind = "LAN_DIRECT", streaming = true,
@@ -99,21 +102,28 @@ fun ReceiveTab(
                 port = port,
                 deviceName = deviceName
             )
-            QrCodeUtils.generateQrBitmap(QrCodeUtils.encodeDirectPayload(payload), 480)
+            QrCodeUtils.encodeDirectPayload(payload)
         } else {
             null
         }
     }
 
-    val activeRecords = remember(records) {
-        records.filter { it.status == TransferStatus.TRANSFERRING || it.status == TransferStatus.PENDING }
-    }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
+
+    val headers = buildList {
+        if (summary.active > 0) add("right:progress")
+        add("right:history")
+        if (summary.canPause || summary.canResume) add("right:controls")
+        if (summary.canRetry) add("right:retry")
+    }
+    val lanQrBitmap = rememberQrBitmap(QrSlot.LAN, qrData, 480)
+    TransferPanes(firstFraction = .41f, locate = { key, _ ->
+        if (key.startsWith("right:record:")) {
+            val id = key.removePrefix("right:record:")
+            val index = records.indexOfFirst { it.id == id }
+            if (index < 0) 0 else headers.size + index
+        } else headers.indexOf(key).takeIf { it >= 0 }
+    }, primary = {
         // Device status & same-Wi-Fi QR code card
         item {
             Card(
@@ -146,7 +156,7 @@ fun ReceiveTab(
                         }
                         if (!localIp.isNullOrBlank()) {
                             FilledTonalButton(
-                                onClick = { showLanQr = !showLanQr },
+                                onClick = { qrPreference = !showLanQr },
                                 shape = RoundedCornerShape(10.dp),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                             ) {
@@ -173,15 +183,11 @@ fun ReceiveTab(
                                     .background(Color.White)
                                     .padding(10.dp)
                             ) {
-                                Image(
-                                    bitmap = lanQrBitmap.asImageBitmap(),
-                                    contentDescription = "同 Wi-Fi 扫码直连二维码",
-                                    modifier = Modifier.size(180.dp)
-                                )
+                                QrImage(lanQrBitmap, "同 Wi-Fi 扫码直连二维码", qrSide(180.dp))
                             }
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "用另一台手机的「发送」页扫码添加本机。连接后双方都可以发送文件。",
+                                text = "在另一台设备的「发送」页扫码，连接后双方都可以发送文件。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -196,7 +202,7 @@ fun ReceiveTab(
                     ) {
                         Text(
                             text = "接收目录 · $destinationLabel" +
-                                " · 信任设备 $trustedCount 台",
+                                "\n信任设备 $trustedCount 台",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f)
@@ -210,14 +216,14 @@ fun ReceiveTab(
             }
         }
 
+    }) {
         // Batch Overall Progress Banner (P1-4)
-        if (activeRecords.isNotEmpty()) {
-            item {
-                val live = activeRecords.mapTo(hashSetOf()) { it.sessionId }
-                val batchRecords = records.filter { it.sessionId in live && it.status != TransferStatus.SKIPPED }
-                val totalBytes = batchRecords.sumOf { it.totalBytes.coerceAtLeast(0L) }
-                val doneBytes = batchRecords.sumOf { it.transferredBytes.coerceAtLeast(0L) }
-                val totalSpeed = activeRecords.sumOf { it.speedBytesPerSec }
+        if (summary.active > 0) {
+            item(key = "right:progress") {
+                val live = summary.live
+                val totalBytes = summary.total
+                val doneBytes = summary.done
+                val totalSpeed = summary.speed
                 val overallProgress = if (totalBytes > 0L) (doneBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
 
                 Card(
@@ -231,7 +237,7 @@ fun ReceiveTab(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "${activeRecords.size} 项进行中 · ${(overallProgress * 100).toInt()}%",
+                                text = "${summary.active} 项进行中 · ${(overallProgress * 100).toInt()}%",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
@@ -283,7 +289,7 @@ fun ReceiveTab(
             }
         }
 
-        item {
+        item(key = "right:history") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -294,7 +300,7 @@ fun ReceiveTab(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
-                if (records.any { it.status != TransferStatus.TRANSFERRING && it.status != TransferStatus.PENDING }) {
+                if (records.size > summary.active) {
                     TextButton(onClick = onClearCompleted) {
                         Text("清除历史")
                     }
@@ -302,20 +308,20 @@ fun ReceiveTab(
             }
         }
 
-        if (activeRecords.any { it.canPause } || records.any { it.canRetry && !it.retrying && it.status == TransferStatus.PAUSED }) {
-            item {
+        if (summary.canPause || summary.canResume) {
+            item(key = "right:controls") {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (activeRecords.any { it.canPause }) TextButton(onClick = onPauseAll) { Text("暂停全部") }
-                    if (records.any { it.canRetry && !it.retrying && it.status == TransferStatus.PAUSED })
+                    if (summary.canPause) TextButton(onClick = onPauseAll) { Text("暂停全部") }
+                    if (summary.canResume)
                         FilledTonalButton(onClick = onResumeAll) { Text("继续全部") }
                 }
             }
         }
-        if (records.any { it.canRetry && !it.retrying && it.status == TransferStatus.FAILED }) {
-            item { TextButton(onClick = onRetryFailed) { Text("重试最近一批失败项") } }
+        if (summary.canRetry) {
+            item(key = "right:retry") { TextButton(onClick = onRetryFailed) { Text("重试最近一批失败项") } }
         }
         if (records.isEmpty()) {
-            item {
+            item(key = "right:empty") {
                 Card(
                     shape = RoundedCornerShape(12.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -341,10 +347,11 @@ fun ReceiveTab(
                 }
             }
         } else {
-            items(records, key = { it.id }) { record ->
+            items(records, key = { "right:record:${it.id}" }) { record ->
                 TransferRecordCard(
                     record = record,
                     onOpen = { onOpenReceivedFile(record) },
+                    onRequeue = { onRequeue(record) },
                     onCopyText = { onCopyText(record.textContent.orEmpty()) },
                     onOpenUrl = { url -> onOpenUrl(url) },
                     onPause = { onPauseRecord(record.id) },
@@ -362,6 +369,7 @@ fun ReceiveTab(
 private fun TransferRecordCard(
     record: TransferRecord,
     onOpen: () -> Unit,
+    onRequeue: () -> Unit,
     onCopyText: () -> Unit,
     onOpenUrl: (String) -> Unit,
     onPause: () -> Unit,
@@ -370,16 +378,29 @@ private fun TransferRecordCard(
     onRetry: () -> Unit,
     onDelete: () -> Unit
 ) {
+    var showActions by remember(record.id) { mutableStateOf(false) }
     val isReceive = record.direction == TransferDirection.RECEIVE
     val isApk = record.fileName.endsWith(".apk", true) || record.fileName.endsWith(".apks",true)
     val firstUrl = remember(record.textContent) {
         record.textContent?.let { extractFirstUrl(it) }
     }
 
+    val available = record.isTextMessage || if (isReceive)
+        record.status == TransferStatus.COMPLETED && record.savedUriString != null else record.sourceUri != null
     Card(
+        modifier = if (available) Modifier.combinedClickable(
+            onClickLabel = "更多操作", onClick = { showActions = true },
+            onLongClick = { showActions = true }) else Modifier,
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
+        if (showActions && available) DropdownMenu(expanded = true, onDismissRequest = { showActions = false }) {
+            DropdownMenuItem(text = { Text("重新加入发送列表") }, onClick = { showActions = false; onRequeue() })
+            if (record.isTextMessage) DropdownMenuItem(text = { Text("复制文本") },
+                onClick = { showActions = false; onCopyText() })
+            else if (isReceive) DropdownMenuItem(text = { Text("打开文件") },
+                onClick = { showActions = false; onOpen() })
+        }
         Column(modifier = Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(

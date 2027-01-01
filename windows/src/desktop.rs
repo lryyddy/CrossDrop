@@ -19,6 +19,29 @@ pub fn alert(s: &str) {
         );
     }
 }
+pub fn elevated() -> bool {
+    use windows_sys::Win32::{
+        Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut info = TOKEN_ELEVATION::default();
+        let mut len = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut info as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of_val(&info) as u32,
+            &mut len,
+        );
+        CloseHandle(token);
+        ok != 0 && info.TokenIsElevated != 0
+    }
+}
 pub fn awake(active: bool) {
     unsafe {
         SetThreadExecutionState(ES_CONTINUOUS | if active { ES_SYSTEM_REQUIRED } else { 0 });

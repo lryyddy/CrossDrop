@@ -188,16 +188,36 @@ class AndroidFileStorage(
             ?.use { it.moveToFirst() && it.getInt(0) == 1 } ?: error("无法确认未完成文件状态")
         if (pending) check(context.contentResolver.delete(parsed,null,null) == 1) { "无法删除未完成的文件" }
     }
-    override fun canResume(uri: String, position: Long) = if (directories.isTree(uri))
-        directories.canResume(uri,position) else mediaState(uri,true) && runCatching {
-        context.contentResolver.openFileDescriptor(uri.toUri(),"r")?.use { it.statSize >= position } == true
-    }.getOrDefault(false)
+    // false means a proven missing, published or truncated file. Exceptions mean
+    // "cannot tell yet" and must reach the caller before any replacement is made.
+    override fun canResume(uri: String, position: Long): Boolean {
+        if (directories.isTree(uri)) return directories.canResume(uri, position)
+        val target = uri.toUri()
+        require(target.authority == MediaStore.AUTHORITY)
+        try {
+            val resolver = context.contentResolver
+            val pending = resolver.query(target, arrayOf(MediaStore.MediaColumns.IS_PENDING),
+                null, null, null)?.use { cursor ->
+                check(!cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING, false))
+                if (!cursor.moveToFirst()) return false
+                check(!cursor.isNull(0))
+                cursor.getInt(0) == 1
+            } ?: error("无法查询未完成文件")
+            if (!pending) return false
+            val length = resolver.openFileDescriptor(target, "r")?.use { it.statSize }
+            check(length != null && length >= 0)
+            return length >= position
+        } catch (e: Exception) {
+            throw java.io.IOException("暂时无法访问接收文件，已保留断点，请检查存储和权限后重试", e)
+        }
+    }
 
-    override fun verifyPending(uri: String, position: Long, boundary: String): Boolean = if (directories.isTree(uri))
-        directories.verify(uri,position,boundary) else runCatching {
-        val fd = context.contentResolver.openFileDescriptor(uri.toUri(),"r") ?: return false
-        ParcelFileDescriptor.AutoCloseInputStream(fd).use { verifyCheckpoint(it,position,boundary) }
-    }.getOrDefault(false)
+    override fun verifyPending(uri: String, position: Long, boundary: String): Boolean {
+        if (directories.isTree(uri)) return directories.verify(uri, position, boundary)
+        val fd = context.contentResolver.openFileDescriptor(uri.toUri(), "r")
+            ?: error("无法读取接收文件，已保留断点")
+        return ParcelFileDescriptor.AutoCloseInputStream(fd).use { verifyCheckpoint(it, position, boundary) }
+    }
 
     override fun reopen(meta: FileMeta, uri: String, position: Long): SavedFileHandle? {
         if (directories.isTree(uri)) return directories.reopen(meta,uri,position)
@@ -281,6 +301,21 @@ class AndroidFileStorage(
         } catch (e: Exception) { fallback.close(); throw e }
     }
 
+    fun fromHistory(record: TransferRecord): SendableFile? {
+        val raw = if (record.direction == com.fastdrop.transfer.protocol.TransferDirection.SEND)
+            record.sourceUri else record.savedUriString?.takeIf {
+                record.status == com.fastdrop.transfer.protocol.TransferStatus.COMPLETED
+            }
+        val uri = raw?.toUri() ?: return null
+        if (uri.scheme != "content") return null
+        val file = resolve(uri, "传输记录") ?: return null
+        if (file.size != record.totalBytes || !runCatching { file.openStream().use { true } }.getOrDefault(false)) {
+            file.dispose()
+            return null
+        }
+        return file
+    }
+
     fun resolveUri(uri: Uri, sourceLabel: String = "文件") = resolve(uri,sourceLabel)
 
     private fun resolve(uri: Uri, sourceLabel: String, knownName: String? = null,
@@ -343,7 +378,7 @@ class AndroidFileStorage(
                     require(size < 0 || f.length() == size)
                 } catch (e: Exception) { f.delete(); if (reserved) shareBudget.release(size); throw e }
                 SendableFile(id, finalName, f.length(), mime.cleanMime(), sourceLabel,
-                    sourceKey = uri.toString(), sample = digest.digest().hex(),
+                    sourceKey = uri.toString(), previewUri = Uri.fromFile(f).toString(), sample = digest.digest().hex(),
                     dispose = { f.delete(); if (reserved) shareBudget.release(size) },
                     openAt = { pos -> f.inputStream().apply { channel.position(pos) } }) { f.inputStream() }
             } else {
@@ -354,7 +389,7 @@ class AndroidFileStorage(
                 }
                 val retained = persistable && retain(uri)
                 SendableFile(id, finalName, size, mime.cleanMime(), sourceLabel, sourceKey = uri.toString(),
-                    sample = hint, dispose = { if (retained) release(uri) },
+                    previewUri = uri.toString(), sample = hint, dispose = { if (retained) release(uri) },
                     revision = rev, openAt = { at -> openAt(uri,at) },
                     checkSource = {
                         when {

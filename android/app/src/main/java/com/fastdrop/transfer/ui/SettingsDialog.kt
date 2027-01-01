@@ -29,13 +29,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.fastdrop.transfer.platform.AppSettings
 import com.fastdrop.transfer.protocol.TrustedDevice
@@ -52,17 +52,19 @@ fun SettingsDialog(
     onOpenFolder: () -> Unit,
     checkingFolder: Boolean,
     onRemoveTrustedDevice: (String) -> Unit,
+    onAutomatic: (String, Boolean) -> Unit = { _, _ -> },
     onDismiss: () -> Unit
 ) {
-    var nameDraft by remember(deviceName) { mutableStateOf(deviceName) }
+    var nameDraft by rememberSaveable(deviceName) { mutableStateOf(deviceName) }
 
-    Dialog(
+    FoldDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.94f)
+                .widthIn(max = 680.dp)
+                .fillMaxWidth(0.96f)
                 .fillMaxHeight(0.86f),
             shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.surface
@@ -245,7 +247,7 @@ fun SettingsDialog(
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "发送时记住设备只免除发送确认。自动接收需在收到文件时单独授权。",
+                            text = "发送时记住设备只免除发送确认。右侧开关允许自动接收文件和文本。逐次确认和每批选择目录仍优先。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -277,7 +279,8 @@ fun SettingsDialog(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                IconButton(onClick = { onRemoveTrustedDevice(dev.deviceId) }) {
+                                Switch(checked = dev.autoReceive, onCheckedChange = { onAutomatic(dev.deviceId, it) })
+                        IconButton(onClick = { onRemoveTrustedDevice(dev.deviceId) }) {
                                     Icon(Icons.Default.DeleteOutline, contentDescription = "移除信任")
                                 }
                             }

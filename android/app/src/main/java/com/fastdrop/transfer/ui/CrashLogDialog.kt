@@ -20,7 +20,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.fastdrop.transfer.FastDropApp
 import com.fastdrop.transfer.platform.CrashLogs
@@ -92,7 +91,7 @@ internal fun CrashLogDialog(logs: CrashLogs, dismiss: () -> Unit) {
             if (report != null) selected = null else dismiss()
         }
     }
-    Dialog(onDismissRequest = ::back, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    FoldDialog(onDismissRequest = ::back, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxWidth(0.94f).widthIn(max = 640.dp).fillMaxHeight(0.86f),
             shape = MaterialTheme.shapes.large) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
@@ -161,7 +160,7 @@ internal fun CrashLogDialog(logs: CrashLogs, dismiss: () -> Unit) {
             }
         }
     }
-    if (confirmClear) AlertDialog(
+    if (confirmClear) FoldAlertDialog(
         onDismissRequest = { confirmClear = false },
         title = { Text("清空崩溃日志？") },
         text = { Text("将删除应用内日志和分享缓存，并隐藏已有系统退出摘要。已经导出的文件不会删除。") },

@@ -49,7 +49,15 @@ pub struct Record {
     pub text: Option<String>,
     pub time: u64,
 }
+// Clipboard images belong to every destination that can still retry them.
+struct PendingCache(PathBuf);
+impl Drop for PendingCache {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 pub struct Job {
+    cache: Mutex<Option<Arc<PendingCache>>>,
     pub uid: String,
     pub batch: String,
     pub record: Mutex<Record>,
@@ -71,6 +79,7 @@ impl Job {
     ) -> Arc<Self> {
         Arc::new(Self {
             uid: id(),
+            cache: Mutex::new(None),
             batch: batch.into(),
             record: Mutex::new(record),
             state: Mutex::new(State::Waiting),
@@ -135,11 +144,7 @@ impl Job {
         self.ended.store(true, Relaxed);
     }
     pub fn cleanup(&self) {
-        if let Some(s) = &self.source
-            && s.cached
-        {
-            let _ = fs::remove_file(&s.path);
-        }
+        self.cache.get_lock().take();
     }
 }
 #[derive(Clone, Deserialize, Serialize)]
@@ -177,6 +182,7 @@ pub struct Decision {
     pub chosen: HashSet<String>,
     pub dir: PathBuf,
     pub trust: bool,
+    pub auto_receive: bool,
 }
 pub struct Prompt {
     pub dir: PathBuf,
@@ -289,11 +295,20 @@ impl App {
         *self.message.get_lock() = s.to_string()
     }
     pub fn trust(&self, pin: &str, name: &str) -> Result<()> {
-        self.cfg
-            .get_lock()
-            .trusted
-            .entry(pin.into())
-            .or_insert((name.into(), false));
+        self.remember_device(pin, name, false)
+    }
+    pub fn remember_device(&self, pin: &str, name: &str, auto_receive: bool) -> Result<()> {
+        // Trust for sending never silently grants (or revokes) incoming permission.
+        {
+            let mut cfg = self.cfg.get_lock();
+            let t = cfg
+                .trusted
+                .entry(pin.into())
+                .or_insert((name.into(), false));
+            if auto_receive {
+                t.1 = true;
+            }
+        }
         self.save(false)
     }
     pub fn announce(&self, kind: &str) -> Announcement {
@@ -471,7 +486,26 @@ impl App {
         sources: Vec<Source>,
         msg: Option<String>,
     ) -> Result<Vec<Arc<Job>>> {
-        ensure!(peer.a.valid() && sources.len() <= 2000);
+        self.send_many(vec![peer], sources, msg)
+    }
+
+    pub fn send_many(
+        self: &Arc<Self>,
+        peers: Vec<Peer>,
+        sources: Vec<Source>,
+        msg: Option<String>,
+    ) -> Result<Vec<Arc<Job>>> {
+        let mut seen = HashSet::new();
+        ensure!(
+            !peers.is_empty()
+                && peers.iter().all(|p| {
+                    p.a.valid()
+                        && p.a.device_id != self.identity.pin
+                        && seen.insert(p.a.device_id.clone())
+                }),
+            "设备列表无效或重复，请重新选择"
+        );
+        ensure!(sources.len() <= 2000, "一批最多 2000 个文件");
         ensure!(
             if sources.is_empty() {
                 msg.as_ref()
@@ -481,37 +515,71 @@ impl App {
             },
             "请选择文件或输入 128 KB 内的文本"
         );
-        let batch = id();
-        let mut jobs = vec![];
-        let record = |name: String, path: PathBuf, size: u64, text| Record {
-            send: true,
-            peer: peer.a.device_name.clone(),
-            name,
-            path,
-            size,
-            text,
-            time: now(),
-        };
-        for src in sources {
-            let rec = record(src.meta.path(), src.path.clone(), src.meta.size, None);
-            jobs.push(Job::new(&batch, rec, Some(src), Some(peer.clone())))
+        let caches: HashMap<_, _> = sources
+            .iter()
+            .filter(|s| s.cached)
+            .map(|s| (s.meta.id.clone(), Arc::new(PendingCache(s.path.clone()))))
+            .collect();
+        let mut scheduled = Vec::with_capacity(peers.len());
+        let mut all = Vec::new();
+        for peer in peers {
+            let batch = id();
+            let mut jobs = vec![];
+            let record = |name: String, path: PathBuf, size: u64, text| Record {
+                send: true,
+                peer: peer.a.device_name.clone(),
+                name,
+                path,
+                size,
+                text,
+                time: now(),
+            };
+            for src in sources.iter().cloned() {
+                let rec = record(src.meta.path(), src.path.clone(), src.meta.size, None);
+                let cache = caches.get(&src.meta.id).cloned();
+                let job = Job::new(&batch, rec, Some(src), Some(peer.clone()));
+                *job.cache.get_lock() = cache;
+                jobs.push(job)
+            }
+            if let Some(text) = msg.clone() {
+                jobs.push(Job::new(
+                    &batch,
+                    record(
+                        "文本消息".into(),
+                        PathBuf::new(),
+                        text.len() as u64,
+                        Some(text),
+                    ),
+                    None,
+                    Some(peer.clone()),
+                ))
+            }
+
+            all.extend(jobs.iter().cloned());
+            scheduled.push((peer, jobs));
         }
-        if let Some(text) = msg {
-            jobs.push(Job::new(
-                &batch,
-                record(
-                    "文本消息".into(),
-                    PathBuf::new(),
-                    text.len() as u64,
-                    Some(text),
-                ),
-                None,
-                Some(peer.clone()),
-            ))
+        self.jobs.get_lock().extend(all.iter().cloned());
+        if scheduled.len() == 1 {
+            let (peer, jobs) = scheduled.pop().unwrap();
+            self.dispatch(peer, jobs);
+        } else {
+            // Each destination needs a separate offer, session and cancellation scope.
+            // Bound simultaneous disk readers even when many devices are selected.
+            let workers = scheduled.len().min(3);
+            let pending = Arc::new(Mutex::new(scheduled.into_iter()));
+            for _ in 0..workers {
+                let app = self.clone();
+                let pending = pending.clone();
+                thread::spawn(move || {
+                    loop {
+                        let next = pending.get_lock().next();
+                        let Some((peer, jobs)) = next else { break };
+                        app.run_batch(peer, jobs);
+                    }
+                });
+            }
         }
-        self.jobs.get_lock().extend(jobs.clone());
-        self.dispatch(peer, jobs.clone());
-        Ok(jobs)
+        Ok(all)
     }
     pub fn control(self: &Arc<Self>, uid: &str, batch: bool, action: &str) {
         let list = self.jobs.get_lock().clone();
@@ -605,44 +673,50 @@ impl App {
     }
     fn dispatch(self: &Arc<Self>, peer: Peer, jobs: Vec<Arc<Job>>) {
         let app = self.clone();
-        thread::spawn(move || {
-            let result = app.transmit(&peer, &jobs);
-            if let Err(e) = result {
-                for j in &jobs {
-                    if !j.ended.load(Relaxed) {
-                        j.finish(&app, Err(anyhow!(e.to_string())))
-                    }
-                }
-            }
-            let mut ok = 0;
-            let mut pause = 0;
-            let mut fail = 0;
-            let mut reason = String::new();
-            let mut cancel = 0;
+        thread::spawn(move || app.run_batch(peer, jobs));
+    }
+    fn run_batch(&self, peer: Peer, jobs: Vec<Arc<Job>>) {
+        let app = self;
+        let result = if jobs.iter().any(|j| j.check().is_ok()) {
+            app.transmit(&peer, &jobs)
+        } else {
+            Err(anyhow!("已停止"))
+        };
+        if let Err(e) = result {
             for j in &jobs {
-                match &*j.state.get_lock() {
-                    State::Done => ok += 1,
-                    State::Failed(e) => {
-                        fail += 1;
-                        reason = e.clone()
-                    }
-                    State::Paused => pause += 1,
-                    _ => cancel += 1,
+                if !j.ended.load(Relaxed) {
+                    j.finish(app, Err(anyhow!(e.to_string())))
                 }
             }
-            let mut msg = format!("{} · 完成 {ok} 项", peer.a.device_name);
-            if pause > 0 {
-                msg += &format!("，暂停 {pause} 项")
+        }
+        let mut ok = 0;
+        let mut pause = 0;
+        let mut fail = 0;
+        let mut reason = String::new();
+        let mut cancel = 0;
+        for j in &jobs {
+            match &*j.state.get_lock() {
+                State::Done => ok += 1,
+                State::Failed(e) => {
+                    fail += 1;
+                    reason = e.clone()
+                }
+                State::Paused => pause += 1,
+                _ => cancel += 1,
             }
-            if cancel > 0 {
-                msg += &format!("，取消或跳过 {cancel} 项")
-            }
-            if fail > 0 {
-                msg += &format!("，失败 {fail} 项 · {reason}")
-            }
-            app.notify(msg.clone());
-            *app.toast.get_lock() = msg;
-        });
+        }
+        let mut msg = format!("{} · 完成 {ok} 项", peer.a.device_name);
+        if pause > 0 {
+            msg += &format!("，暂停 {pause} 项")
+        }
+        if cancel > 0 {
+            msg += &format!("，取消或跳过 {cancel} 项")
+        }
+        if fail > 0 {
+            msg += &format!("，失败 {fail} 项 · {reason}")
+        }
+        app.notify(msg.clone());
+        *app.toast.get_lock() = msg;
     }
     fn transmit(&self, peer: &Peer, jobs: &[Arc<Job>]) -> Result<()> {
         let connect = || wire::connect(self, peer.addr, Some(&peer.a.device_id));

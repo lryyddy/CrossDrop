@@ -104,6 +104,75 @@ class TransferTest {
         dst.stagingDir.deleteRecursively()
     }
 
+    @Test fun concurrentRecipientsKeepSourceUntilRetryAndConsentIsIndependent() {
+        val other = Disk()
+        val identity = keys()
+        val second = TransferEngine(identity, "receiver2", "C", fileSink = other, persistenceStore = other)
+        try {
+            second.start(0, loop, false)
+            val one = peer.copy(streaming = true)
+            val two = one.copy(deviceId = identity.pin, deviceName = "receiver2", port = second.serverPort.value)
+            val disposed = AtomicInteger()
+            val bytes = ByteArray(4 * 1024 * 1024 + 13) { it.toByte() }
+            val source = file("group.bin", bytes).copy(dispose = { disposed.incrementAndGet() })
+            tx.addQueuedFiles(listOf(source))
+            assertFalse(tx.sendMany(listOf(one, two), listOf("missing"), null))
+            assertTrue(tx.sendMany(listOf(one, two, one), listOf(source.id), null))
+            waitUntil { rx.pendingOffer.value != null && second.pendingOffer.value != null }
+            assertEquals(2, tx.records.value.map { it.sessionId }.distinct().size)
+            val offer = rx.pendingOffer.value!!
+            offer.onDecision(setOf(source.id), true, autoReceive = false)
+            waitUntil { tx.queuedFiles.value.isEmpty() }
+            assertArrayEquals(bytes, dst.saved["group.bin"])
+            assertFalse(rx.trustedDevices.value.single().autoReceive)
+            assertEquals(0, disposed.get())
+            second.pendingOffer.value!!.onDecision(null, false)
+            done()
+            val failed = tx.records.value.single { it.peerName == "receiver2" }
+            assertEquals(TransferStatus.FAILED, failed.status)
+            assertEquals(0, disposed.get())
+            tx.retryTransfer(failed.id)
+            approve(second)
+            done()
+            waitUntil { disposed.get() == 1 }
+            assertEquals(1, dst.commits.get())
+            assertArrayEquals(bytes, other.saved["group.bin"])
+            rx.setAutoReceive(tx.deviceId, true)
+            val message = "并发文本"
+            assertTrue(tx.sendMany(listOf(one, two), emptyList(), message))
+            approve(second)
+            done()
+            waitUntil { listOf(second, rx).all { r -> r.records.value.any { it.textContent == message } } }
+            rx.setAutoReceive(tx.deviceId, false)
+            assertFalse(rx.trustedDevices.value.single().autoReceive)
+        } finally {
+            second.shutdown()
+            other.stagingDir.deleteRecursively()
+        }
+    }
+
+    @Test fun pausedGroupKeepsAllDestinationsWhenHistoryWouldNormallyTrim() {
+        val disks = List(3) { Disk() }
+        val extra = disks.map { TransferEngine(keys(), "peer", "C", fileSink = it, persistenceStore = it) }
+        try {
+            extra.forEach { it.start(0, loop, false) }
+            val targets = (extra + rx).mapIndexed { i, r ->
+                peer.copy(deviceId = r.deviceId, deviceName = "receiver$i", port = r.serverPort.value, streaming = true)
+            }
+            val files = List(125) { file("item$it.txt") }
+            tx.addQueuedFiles(files)
+            assertTrue(tx.sendMany(targets, files.map { it.id }, null))
+            waitUntil { (extra + rx).count { it.pendingOffer.value != null } == 3 }
+            assertEquals(4, tx.records.value.map { it.sessionId }.distinct().size)
+            tx.pauseAll()
+            waitUntil { tx.records.value.none { it.active } }
+            assertEquals(500, tx.records.value.count { it.status == TransferStatus.PAUSED && it.canRetry })
+        } finally {
+            extra.forEach { it.shutdown() }
+            disks.forEach { it.stagingDir.deleteRecursively() }
+        }
+    }
+
     @Test fun discoveryAdaptsWithoutMissingWindowsTimeout() {
         assertEquals(2000L, beaconIntervalMs(9999, true, true))
         assertEquals(5000L, beaconIntervalMs(10000, true, false))

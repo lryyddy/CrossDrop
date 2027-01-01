@@ -67,6 +67,7 @@ data class SendableFile(
     val folder: String = "", val sourceKey: String = id, val dispose: () -> Unit = {},
     val revision: Long = 0, val openAt: ((Long) -> InputStream)? = null,
     val sample: String = "",
+    val previewUri: String? = null,
     val checkSource: () -> Boolean = { true },
     val openStream: () -> InputStream
 ) {
@@ -144,6 +145,8 @@ data class TransferRecord(
     val batchSize: Int = 1,
     val errorMessage: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
+    val sourceUri: String? = null,
+    @Transient val sendGroup: String? = null,
     @Transient val canPause: Boolean = false,
     @Transient
     val canRetry: Boolean = false,
@@ -168,8 +171,9 @@ data class IncomingTransferOffer(
     val inspect: (ReceiveTarget) -> SavePreview,
     private val answer: (ReceiveChoice?, Boolean) -> Unit
 ) {
-    fun onDecision(ids: Set<String>?, trust: Boolean, target: ReceiveTarget = preview.target) =
-        answer(ids?.let { ReceiveChoice(it,target) },trust)
+    fun onDecision(ids: Set<String>?, trust: Boolean, target: ReceiveTarget = preview.target,
+                   autoReceive: Boolean = trust) =
+        answer(ids?.let { ReceiveChoice(it,target,trust && autoReceive) },trust)
     val isTextOffer get() = textBytes > 0
 }
 fun String.shortPin(): String = if (isPin()) java.math.BigInteger(this,16)

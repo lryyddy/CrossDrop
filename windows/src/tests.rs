@@ -88,6 +88,7 @@ fn confirm(a: &App, dir: PathBuf, skip: &str) {
             .collect(),
         dir,
         trust: true,
+        auto_receive: false,
     }))
     .unwrap()
 }
@@ -156,6 +157,78 @@ fn two_pcs() -> Result<()> {
     done(&jobs);
     assert_eq!(rx.history.get_lock()[0].text.as_deref(), Some("窗口文本 🖥"));
     rx.quit.store(true, Relaxed);
+    Ok(())
+}
+#[test]
+fn multi_send_shares_cache_and_keeps_destinations_independent() -> Result<()> {
+    let (a, addr_a) = local()?;
+    let (b, addr_b) = local()?;
+    let tx = App::load(folder())?;
+    let left = wire::probe(&tx, addr_a)?;
+    let right = wire::probe(&tx, addr_b)?;
+    let file = folder().join("临时截图.png");
+    fs::write(&file, data())?;
+    let sources = scan(vec![file.clone()], true)?;
+    assert!(
+        tx.send_many(vec![left.clone(), left.clone()], sources.clone(), None)
+            .is_err()
+    );
+    assert!(tx.jobs.get_lock().is_empty() && file.exists());
+    let jobs = tx.send_many(vec![left.clone(), right.clone()], sources, None)?;
+    assert_ne!(jobs[0].batch, jobs[1].batch);
+    let dest_a = folder();
+    let dest_b = folder();
+    wait(|| a.prompt.get_lock().is_some() && b.prompt.get_lock().is_some());
+    confirm(&a, dest_a.clone(), "");
+    done(&jobs[..1]);
+    assert!(file.is_file());
+    assert!(!a.cfg.get_lock().trusted[&tx.identity.pin].1);
+    let p = b.prompt.get_lock().take().unwrap();
+    p.tx.send(None).unwrap();
+    wait(|| jobs[1].ended.load(Relaxed));
+    assert!(matches!(*jobs[1].state.get_lock(), State::Failed(_)));
+    assert!(file.is_file());
+    tx.control(&jobs[1].uid, true, "retry");
+    confirm(&b, dest_b.clone(), "");
+    done(&jobs);
+    assert!(!file.exists());
+    assert_eq!(fs::read(dest_a.join("临时截图.png"))?, data());
+    assert_eq!(fs::read(dest_b.join("临时截图.png"))?, data());
+    assert_eq!(a.history.get_lock().len(), 1);
+    a.remember_device(&tx.identity.pin, "my phone", true)?;
+    b.remember_device(&tx.identity.pin, "my phone", true)?;
+    let text = tx.send_many(vec![left, right], vec![], Some("两台设备".into()))?;
+    done(&text);
+    for rx in [a, b] {
+        assert_eq!(rx.history.get_lock()[0].text.as_deref(), Some("两台设备"));
+        rx.quit.store(true, Relaxed);
+    }
+    Ok(())
+}
+
+#[test]
+fn history_requeue_checks_current_file() -> Result<()> {
+    let path = folder().join("测试.png");
+    fs::write(&path, b"data")?;
+    let record = engine::Record {
+        path: path.clone(),
+        name: "测试.png".into(),
+        time: now(),
+        size: 4,
+        peer: "PC".into(),
+        text: None,
+        send: false,
+    };
+    let source = storage::from_record(&record)?;
+    assert_eq!(source[0].path, path);
+    assert!(!source[0].cached);
+    fs::write(&path, b"changed")?;
+    assert!(storage::from_record(&record).is_err());
+    fs::remove_file(&path)?;
+    assert!(storage::from_record(&record).is_err());
+    fs::create_dir(&path)?;
+    fs::write(path.join("private.txt"), b"data")?;
+    assert!(storage::from_record(&record).is_err());
     Ok(())
 }
 pub(crate) fn dummy() -> Arc<Job> {

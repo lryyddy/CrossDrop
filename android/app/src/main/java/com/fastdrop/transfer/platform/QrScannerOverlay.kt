@@ -24,7 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material3.AlertDialog
+import com.fastdrop.transfer.ui.FoldAlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -44,7 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
+import com.fastdrop.transfer.ui.FoldDialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
@@ -68,7 +68,7 @@ fun QrScannerDialog(
     val onResult by rememberUpdatedState(onScanned)
     var failure by remember { mutableStateOf<String?>(null) }
     failure?.let { message ->
-        AlertDialog(
+        FoldAlertDialog(
             onDismissRequest = onDismiss,
             title = { Text("暂时无法扫码") },
             text = { Text("$message\n也可以在「发送」页的「附近设备」旁手动输入 IP 和端口连接。") },
@@ -78,7 +78,7 @@ fun QrScannerDialog(
         return
     }
 
-    Dialog(
+    FoldDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
@@ -86,7 +86,8 @@ fun QrScannerDialog(
             modifier = Modifier.fillMaxSize(),
             color = Color.Black
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
+            androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+                val targetSize = minOf(maxWidth * 0.72f, maxHeight * 0.58f, 360.dp)
                 val context = LocalContext.current
                 key(lifecycleOwner, context) {
                     val session = remember {
@@ -103,7 +104,7 @@ fun QrScannerDialog(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 40.dp, start = 16.dp, end = 16.dp)
+                        .padding(top = 12.dp, start = 12.dp, end = 12.dp)
                 ) {
                     IconButton(
                         onClick = onDismiss,
@@ -123,12 +124,12 @@ fun QrScannerDialog(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(250.dp)
+                            .size(targetSize)
                             .border(3.dp, Color(0xFF60A5FA), RoundedCornerShape(20.dp))
                     )
                     Spacer(modifier = Modifier.height(20.dp))
                     Text(
-                        text = "对准电脑或手机上的「极速互传」二维码",
+                        text = "对准另一台设备的「极速互传」二维码",
                         color = Color.White,
                         style = MaterialTheme.typography.bodyLarge,
                         modifier = Modifier

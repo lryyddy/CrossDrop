@@ -7,6 +7,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import com.fastdrop.transfer.protocol.*
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -28,31 +30,20 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Computer
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.WifiTethering
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
+import com.fastdrop.transfer.ui.FoldAlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -69,16 +60,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.lifecycleScope
+import androidx.activity.viewModels
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import com.fastdrop.transfer.ui.AppPickerState
+import com.fastdrop.transfer.ui.TransferShell
+import com.fastdrop.transfer.ui.LocalFold
+import com.fastdrop.transfer.ui.LocalQrImages
+import com.fastdrop.transfer.ui.QrImages
+import com.fastdrop.transfer.ui.QrSlot
+import com.fastdrop.transfer.ui.separatingFold
 import com.fastdrop.transfer.platform.QrCodeUtils
 import com.fastdrop.transfer.platform.QrScannerDialog
-import com.fastdrop.transfer.platform.TransferForegroundService
 import com.fastdrop.transfer.protocol.IncomingTransferOffer
-import com.fastdrop.transfer.protocol.TransferStatus
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fastdrop.transfer.protocol.formatBytes
 import com.fastdrop.transfer.ui.HotspotDirectTab
 import com.fastdrop.transfer.ui.InstalledAppsPickerDialog
@@ -95,12 +94,65 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
+// Transient, potentially large or sensitive selections stay out of the saved-state Bundle.
+internal class IncomingSelection(val id: String, val all: Set<String>) {
+    val selected = mutableStateOf(all)
+    val trust = mutableStateOf(false)
+    val automatic = mutableStateOf(false)
+    var alternate by mutableStateOf<SavePreview?>(null)
+}
+
+// Credentials and trust choices live only as long as their exact request.
+internal sealed interface HotspotRequest {
+    data object Create : HotspotRequest
+    class Join(val payload: QrDirectPayload) : HotspotRequest
+}
+
+internal class SendConfirmation(val peer: PeerDevice, val text: String?, files: List<SendableFile>,
+                                val recipients: List<PeerDevice> = listOf(peer)) {
+    val fileIds = if (text == null) files.map { it.id } else emptyList()
+    val bytes = text?.toByteArray()?.size?.toLong() ?: files.sumOf { it.size }
+    var rememberDevice by mutableStateOf(false)
+}
+
+internal class TransferUiState : ViewModel() {
+    val qrImages = QrImages()
+    val sharedIntents = ArrayDeque<Intent>()
+    val tab = MutableStateFlow(0)
+    val draft = MutableStateFlow("")
+    var hotspotRequest: HotspotRequest? = null
+    var chosen by mutableStateOf<Set<String>?>(null)
+    val confirmSend = mutableStateOf<SendConfirmation?>(null)
+    val scan = mutableStateOf<kotlinx.coroutines.Job?>(null)
+    val countScanned = mutableIntStateOf(0)
+    val checkingFolder = mutableStateOf(false)
+    val parts = mutableStateOf<List<PendingEntry>?>(null)
+    var picker by mutableStateOf<AppPickerState?>(null)
+    private var incoming: IncomingSelection? = null
+
+    fun selectionFor(offer: IncomingTransferOffer?): IncomingSelection? {
+        if (offer == null) incoming = null
+        else if (incoming?.id != offer.offerId) {
+            incoming = IncomingSelection(offer.offerId, offer.files.mapTo(hashSetOf()) { it.id })
+        }
+        return incoming
+    }
+}
+
 class MainActivity : ComponentActivity() {
 
     private val app by lazy { application as FastDropApp }
-    private val sharedIntents = ArrayDeque<Intent>()
-    private val selectedTabState = MutableStateFlow(0)
-    private val pendingTextDraftState = MutableStateFlow("")
+    private val ui by viewModels<TransferUiState>()
+    private val sharedIntents get() = ui.sharedIntents
+
+    override fun onKeyShortcut(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        val tab = keyCode - android.view.KeyEvent.KEYCODE_1
+        if (event.hasModifiers(android.view.KeyEvent.META_CTRL_ON) && tab in 0..3) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) ui.tab.value = tab
+            return true
+        }
+        return super.onKeyShortcut(keyCode, event)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -108,55 +160,58 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) sharedIntents.add(intent)
         setContent {
             CrossDropTheme {
-                val ready by app.ready.collectAsState()
-                if (ready == null) {
-                    Column(Modifier.padding(32.dp)) { Text("正在准备安全连接…") }
-                    return@CrossDropTheme
-                }
-                if (ready != true) {
-                    var confirm by remember { mutableStateOf(false) }
-                    fun tryKey(temporary: Boolean = false, reset: Boolean = false) {
-                        app.retryIdentity(temporary,reset)
+                androidx.compose.runtime.CompositionLocalProvider(
+                    LocalFold provides separatingFold(), LocalQrImages provides ui.qrImages
+                ) {
+                    val ready by app.ready.collectAsState()
+                    if (ready == null) {
+                        Column(Modifier.padding(32.dp)) { Text("正在准备安全连接…") }
+                        return@CompositionLocalProvider
                     }
-                    Column(Modifier.padding(32.dp)) {
-                        Text("系统密钥库暂不可用",style = MaterialTheme.typography.titleLarge)
-                        Text("请解锁后重试。临时身份仅在本次运行有效，仍使用加密连接，需重新核对设备码。")
-                        Button(onClick = { tryKey() }) { Text("重试") }
-                        CrashLogEntry()
-                        TextButton(onClick = { tryKey(temporary = true) }) { Text("本次使用临时身份") }
-                        TextButton(onClick = { confirm = true }) { Text("重建设备身份") }
-                    }
-                    if (confirm) AlertDialog(onDismissRequest = { confirm = false },title = { Text("重建设备身份？") },
-                        text = { Text("旧身份将永久失效，其他手机需重新验证本机。") },
-                        confirmButton = { Button(onClick = { confirm = false; tryKey(reset = true) }) { Text("确定重建") } },
-                        dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } })
-                    return@CrossDropTheme
-                }
-                LaunchedEffect(Unit) {
-                    while (sharedIntents.isNotEmpty()) handleShareIntent(sharedIntents.removeFirst())
-                }
-                CrossDropMainScreen(
-                    app = app,
-                    externalTabFlow = selectedTabState,
-                    pendingTextFlow = pendingTextDraftState,
-                    onKeepScreenOnChanged = { keepOn ->
-                        if (keepOn) {
-                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        } else {
-                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    if (ready != true) {
+                        var confirm by remember { mutableStateOf(false) }
+                        fun tryKey(temporary: Boolean = false, reset: Boolean = false) {
+                            app.retryIdentity(temporary,reset)
                         }
-                    },
-                    onCopyToClipboard = { label, text ->
-                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText(label, text))
-                        Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
-                    },
-                    onReadClipboard = {
-                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-                    },
-                    onShowToast = { msg -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
-                )
+                        Column(Modifier.padding(32.dp)) {
+                            Text("系统密钥库暂不可用",style = MaterialTheme.typography.titleLarge)
+                            Text("请解锁后重试。临时身份仅在本次运行有效，仍使用加密连接，需重新核对设备码。")
+                            Button(onClick = { tryKey() }) { Text("重试") }
+                            CrashLogEntry()
+                            TextButton(onClick = { tryKey(temporary = true) }) { Text("本次使用临时身份") }
+                            TextButton(onClick = { confirm = true }) { Text("重建设备身份") }
+                        }
+                        if (confirm) FoldAlertDialog(onDismissRequest = { confirm = false },title = { Text("重建设备身份？") },
+                            text = { Text("旧身份将永久失效，其他手机需重新验证本机。") },
+                            confirmButton = { Button(onClick = { confirm = false; tryKey(reset = true) }) { Text("确定重建") } },
+                            dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } })
+                        return@CompositionLocalProvider
+                    }
+                    LaunchedEffect(Unit) {
+                        while (sharedIntents.isNotEmpty()) handleShareIntent(sharedIntents.removeFirst())
+                    }
+                    CrossDropMainScreen(
+                        app = app,
+                        ui = ui,
+                        onKeepScreenOnChanged = { keepOn ->
+                            if (keepOn) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            } else {
+                                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                        },
+                        onCopyToClipboard = { label, text ->
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText(label, text))
+                            Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+                        },
+                        onReadClipboard = {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+                        },
+                        onShowToast = { msg -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+                    )
+                }
             }
         }
     }
@@ -186,20 +241,22 @@ class MainActivity : ComponentActivity() {
         val action = intent?.action ?: return
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
 
-        lifecycleScope.launch(Dispatchers.IO) {
+        val app = this.app
+        val state = ui
+        state.viewModelScope.launch(Dispatchers.IO) {
             val sharedFiles = app.fileStorage.extractSharedFiles(intent)
             if (sharedFiles.isNotEmpty()) {
                 val added = app.engine.addQueuedFiles(sharedFiles, replaceExisting = false)
-                app.engine.setBanner("已从系统分享导入 $added 个文件，重复或超限 ${sharedFiles.size - added} 个，点击下方设备或无网直连即可发送")
-                selectedTabState.value = 0
+                app.engine.setBanner("已从系统分享导入 $added 个文件，重复或超限 ${sharedFiles.size - added} 个，点击附近设备或无网直连即可发送")
+                state.tab.value = 0
                 return@launch
             }
 
             val sharedText = app.fileStorage.extractSharedText(intent)
             if (!sharedText.isNullOrBlank()) {
-                pendingTextDraftState.value = sharedText
-                app.engine.setBanner("已从系统分享导入文本，点击下方设备「发文本」即可秒传")
-                selectedTabState.value = 0
+                state.draft.value = sharedText
+                app.engine.setBanner("已从系统分享导入文本，点击附近设备「发文本」即可秒传")
+                state.tab.value = 0
             } else {
                 app.engine.setBanner("未能读取系统分享的内容，请重试或从「已装应用」直接选择")
             }
@@ -211,19 +268,17 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun CrossDropMainScreen(
     app: FastDropApp,
-    externalTabFlow: MutableStateFlow<Int>,
-    pendingTextFlow: MutableStateFlow<String>,
+    ui: TransferUiState,
     onKeepScreenOnChanged: (Boolean) -> Unit,
     onCopyToClipboard: (label: String, text: String) -> Unit,
     onReadClipboard: () -> String,
     onShowToast: (String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var currentTab by remember { mutableIntStateOf(0) }
-    val externalTab by externalTabFlow.collectAsState()
-    LaunchedEffect(externalTab) {
-        currentTab = externalTab
-    }
+    val externalTabFlow = ui.tab
+    val pendingTextFlow = ui.draft
+    val currentTab by externalTabFlow.collectAsState()
+    val tabState = rememberSaveableStateHolder()
 
     val pendingTextDraft by pendingTextFlow.collectAsState()
     val settings by app.settingsStore.settings.collectAsState()
@@ -232,7 +287,7 @@ private fun CrossDropMainScreen(
     val serverPort by app.engine.serverPort.collectAsState()
     val queuedFiles by app.engine.queuedFiles.collectAsState()
     val peers by app.engine.peers.collectAsState()
-    val records by app.engine.records.collectAsState()
+    val activeTransferCount by app.engine.activeTransfers.collectAsStateWithLifecycle()
     val trustedDevices by app.engine.trustedDevices.collectAsState()
     val pendingOffer by app.engine.pendingOffer.collectAsState()
     val webEnabled by app.engine.webPortalEnabled.collectAsState()
@@ -241,11 +296,14 @@ private fun CrossDropMainScreen(
     val isBusyTransferring by app.engine.isBusyTransferring.collectAsState()
 
     val activeHotspot by app.hotspotManager.activeHotspot.collectAsState()
+    androidx.compose.runtime.SideEffect {
+        if (activeHotspot == null || directToken.isNullOrBlank()) ui.qrImages.clear(QrSlot.HOTSPOT)
+        if (!webEnabled) ui.qrImages.clear(QrSlot.WEB)
+    }
     val hotspotError by app.hotspotManager.hotspotError.collectAsState()
     val clientState by app.hotspotManager.clientState.collectAsState()
 
-    var showAppsPicker by remember { mutableStateOf(false) }
-    var showQrScanner by remember { mutableStateOf(false) }
+    var showQrScanner by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
 
     // Keep screen on dynamically while transferring or running offline hotspot if enabled in Settings
@@ -261,7 +319,6 @@ private fun CrossDropMainScreen(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { }
 
-    var qrWaiting by remember { mutableStateOf<QrDirectPayload?>(null) }
     fun connectHotspot(payload: QrDirectPayload) {
         app.engine.setBanner("正在连接 ${payload.ssid}，请在系统弹窗确认")
         app.hotspotManager.connectToHotspot(payload.ssid, payload.password, payload.security,
@@ -277,21 +334,32 @@ private fun CrossDropMainScreen(
     val wifiPerms = if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
         else arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
     fun wifiReady() = wifiPerms.all { ContextCompat.checkSelfPermission(app, it) == PackageManager.PERMISSION_GRANTED }
-    fun wifiGranted(payload: QrDirectPayload?) {
-        if (payload == null) app.hotspotManager.startLocalHotspot() else connectHotspot(payload)
+    fun executeHotspot(request: HotspotRequest) {
+        when (request) {
+            HotspotRequest.Create -> app.hotspotManager.startLocalHotspot()
+            is HotspotRequest.Join -> connectHotspot(request.payload)
+        }
     }
     val hotspotPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        val pending = qrWaiting
-        qrWaiting = null
-        if (wifiReady()) wifiGranted(pending)
-        else app.engine.setBanner(if (Build.VERSION.SDK_INT >= 33) "请在系统设置允许附近设备权限，或改用同一 Wi-Fi 传输"
-            else "临时热点需要精确位置权限，请开启定位并授予精确位置，或改用同一 Wi-Fi 传输")
+        val request = ui.hotspotRequest
+        ui.hotspotRequest = null
+        when {
+            request == null -> app.engine.setBanner("上次热点操作已失效，请重新扫码或开启热点")
+            wifiReady() -> executeHotspot(request)
+            else -> app.engine.setBanner(if (Build.VERSION.SDK_INT >= 33) "请在系统设置允许附近设备权限，或改用同一 Wi-Fi 传输"
+                else "临时热点需要精确位置权限，请开启定位并授予精确位置，或改用同一 Wi-Fi 传输")
+        }
     }
-    fun requestHotspot(payload: QrDirectPayload?) {
-        if (wifiReady()) wifiGranted(payload)
+    fun requestHotspot(request: HotspotRequest) {
+        if (ui.hotspotRequest != null) return
+        if (wifiReady()) executeHotspot(request)
         else {
-            qrWaiting = payload
-            hotspotPermLauncher.launch(wifiPerms)
+            ui.hotspotRequest = request
+            try { hotspotPermLauncher.launch(wifiPerms) }
+            catch (_: RuntimeException) {
+                ui.hotspotRequest = null
+                app.engine.setBanner("无法请求热点权限，请检查系统设置后重试")
+            }
         }
     }
 
@@ -305,11 +373,12 @@ private fun CrossDropMainScreen(
         }
     }
 
-    var requestedNotifications by remember { mutableStateOf(false) }
+    var requestedNotifications by rememberSaveable { mutableStateOf(false) }
+    val lifecycle by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val needsNotice = settings.standbyEnabled || webEnabled || activeHotspot != null ||
-        clientState is com.fastdrop.transfer.platform.HotspotClientState.Connected || isBusyTransferring
-    LaunchedEffect(needsNotice) {
-        if (!needsNotice || requestedNotifications) return@LaunchedEffect
+        clientState is com.fastdrop.transfer.platform.HotspotClientState.Connected || isBusyTransferring || pendingOffer != null
+    LaunchedEffect(needsNotice, lifecycle) {
+        if (lifecycle != androidx.lifecycle.Lifecycle.State.RESUMED || !needsNotice || requestedNotifications) return@LaunchedEffect
         requestedNotifications = true
         val perms = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -323,14 +392,14 @@ private fun CrossDropMainScreen(
         }
     }
 
-    var scan by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    var countScanned by remember { mutableIntStateOf(0) }
-    if (scan != null) AlertDialog(onDismissRequest = { scan?.cancel() },title = { Text("正在扫描文件夹") },
+    var scan by ui.scan
+    var countScanned by ui.countScanned
+    if (scan != null) FoldAlertDialog(onDismissRequest = { scan?.cancel() },title = { Text("正在扫描文件夹") },
         text = { Text("已找到 $countScanned 项") },
         confirmButton = { TextButton(onClick = { scan?.cancel() }) { Text("取消") } })
     var folderRequest by rememberSaveable { mutableStateOf<String?>(null) }
-    var checkingFolder by remember { mutableStateOf(false) }
-    var alternate by remember(pendingOffer?.offerId) { mutableStateOf<SavePreview?>(null) }
+    var checkingFolder by ui.checkingFolder
+    val incoming = remember(pendingOffer?.offerId) { ui.selectionFor(pendingOffer) }
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         val request = folderRequest
         folderRequest = null
@@ -338,18 +407,18 @@ private fun CrossDropMainScreen(
             val offer = app.engine.pendingOffer.value?.takeIf { it.offerId == request }
             if (request == "default" || offer != null) {
                 checkingFolder = true
-                scope.launch {
+                ui.viewModelScope.launch {
                     try {
                         val where = withContext(Dispatchers.IO) { app.fileStorage.chooseFolder(uri) }
                         if (offer == null) {
                             app.settingsStore.updateSettings { it.copy(receiveTree = where.tree,receiveLabel = where.label) }
-                            onShowToast("接收目录已更新")
+                        Toast.makeText(app, "接收目录已更新", Toast.LENGTH_SHORT).show()
                         } else {
                             val preview = withContext(Dispatchers.IO) { offer.inspect(where) }
-                            if (app.engine.pendingOffer.value === offer) alternate = preview
+                        if (app.engine.pendingOffer.value === offer) ui.selectionFor(offer)?.alternate = preview
                         }
                     } catch (e: Exception) {
-                        onShowToast(e.message ?: "请重新选择可写的本地目录")
+                    Toast.makeText(app, e.message ?: "请重新选择可写的本地目录", Toast.LENGTH_SHORT).show()
                     } finally { checkingFolder = false }
                 }
             }
@@ -382,7 +451,7 @@ private fun CrossDropMainScreen(
     val treePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             countScanned = 0
-            scan = scope.launch {
+            scan = ui.viewModelScope.launch {
                 try {
                     val (files,errors) = withContext(Dispatchers.IO) {
                         app.fileStorage.resolveTree(uri) { n -> ensureActive(); countScanned = n }
@@ -400,7 +469,7 @@ private fun CrossDropMainScreen(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            scope.launch(Dispatchers.IO) {
+            ui.viewModelScope.launch(Dispatchers.IO) {
                 val items = uris.mapNotNull { app.fileStorage.resolveUri(it, sourceLabel = "文件") }
                 val count = app.engine.addQueuedFiles(items)
                 if (count < uris.size) app.engine.setBanner("已加入 $count 项 · 不可读 ${uris.size - items.size} 项 · 重复或超限 ${items.size - count} 项")
@@ -413,7 +482,7 @@ private fun CrossDropMainScreen(
         ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            scope.launch(Dispatchers.IO) {
+            ui.viewModelScope.launch(Dispatchers.IO) {
                 val items = uris.mapNotNull { app.fileStorage.resolveUri(it, sourceLabel = "相册") }
                 val count = app.engine.addQueuedFiles(items)
                 if (count < uris.size) app.engine.setBanner("已加入 $count 项 · 不可读 ${uris.size - items.size} 项 · 重复或超限 ${items.size - count} 项")
@@ -434,39 +503,50 @@ private fun CrossDropMainScreen(
         }
     }
 
-    var confirmSend by remember { mutableStateOf<Pair<PeerDevice, String?>?>(null) }
-    fun send(peer: PeerDevice, text: String?) {
-        if (text == null) app.engine.sendQueuedFilesToPeer(peer)
-        else { app.engine.sendTextToPeer(peer,text); pendingTextFlow.value = "" }
-        currentTab = 1
+    var confirmSend by ui.confirmSend
+    fun send(request: SendConfirmation) {
+        if (!app.engine.sendMany(request.recipients, request.fileIds, request.text)) return
+        request.text?.let { pendingTextFlow.compareAndSet(it, "") }
+        if (request.rememberDevice) request.recipients.forEach(app.engine::rememberRecipient)
+        ui.chosen = null
         externalTabFlow.value = 1
     }
-    fun requestSend(peer: PeerDevice, text: String?) {
+    fun verified(peer: PeerDevice) =
+        peer.verifiedByQr || (!app.temporaryIdentity && peer.deviceId in trustedIdSet)
+    fun requestSend(devices: List<PeerDevice>, text: String?) {
+        val targets = devices.distinctBy { it.deviceId }
+        if (targets.isEmpty()) return
+        val request = SendConfirmation(targets.first(), text, queuedFiles, targets)
         when {
-            peer.protocolVersion != PROTOCOL_VERSION -> app.engine.setBanner(UPGRADE)
-            text != null && text.toByteArray().size > MAX_TEXT -> app.engine.setBanner("文字超过 128 KB，请改为文件发送")
-            peer.verifiedByQr || (!app.temporaryIdentity && peer.deviceId in trustedIdSet) -> send(peer,text)
-            else -> confirmSend = peer to text
+            targets.any { it.protocolVersion != PROTOCOL_VERSION } -> app.engine.setBanner(UPGRADE)
+            text != null && request.bytes > MAX_TEXT -> app.engine.setBanner("文字超过 128 KB，请改为文件发送")
+            targets.all(::verified) -> send(request)
+            else -> confirmSend = request
         }
     }
-    confirmSend?.let { (peer, text) ->
-        var rememberPeer by remember(peer.deviceId) { mutableStateOf(false) }
-        AlertDialog(onDismissRequest = { confirmSend = null },
-            title = { Text("确认接收设备") },
-            text = { Column {
-                val remote = peer.deviceId.shortPin()
-                val local = app.engine.deviceId.shortPin()
-                Text("请核对 ${peer.deviceName} 接收页的设备码\n$remote\n\n本机设备码 $local")
-                if (!peer.streaming) Text("若对方未显示 6 位设备码，请扫码连接或升级后再核对。")
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(rememberPeer,{ rememberPeer = it })
-                    Text("记住此设备，下次发送免确认")
+    confirmSend?.let { request ->
+        FoldAlertDialog(onDismissRequest = { confirmSend = null },
+            title = { Text("确认接收设备 · ${request.recipients.size} 台") },
+            text = { LazyColumn(Modifier.heightIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    Text(if (request.text == null) "每台发送 ${request.fileIds.size} 个文件 · ${formatBytes(request.bytes)}"
+                        else "每台发送文本 · ${formatBytes(request.bytes)}")
+                    Text("本机设备码 ${app.engine.deviceId.shortPin()}，请核对接收端设备码。")
+                }
+                items(request.recipients, key = { it.deviceId }) { device ->
+                    Text("${device.deviceName} · ${device.deviceId.shortPin()}" + if (verified(device)) " · 已验证" else "")
+                    if (!device.streaming) Text("若对方未显示 6 位设备码，请扫码连接或升级后再核对。")
+                }
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(request.rememberDevice, { request.rememberDevice = it })
+                        Text("记住这些设备，下次发送免确认")
+                    }
                 }
             } },
             confirmButton = { Button(onClick = {
                 confirmSend = null
-                if (rememberPeer) app.engine.rememberRecipient(peer)
-                send(peer,text)
+                send(request)
             }) { Text("一致，发送") } },
             dismissButton = { TextButton(onClick = { confirmSend = null }) { Text("取消") } })
     }
@@ -478,7 +558,7 @@ private fun CrossDropMainScreen(
     webSession?.let { session ->
         val request by session.request.collectAsState()
         request?.let { req ->
-            AlertDialog(onDismissRequest = { req.decision.complete(false) },
+            FoldAlertDialog(onDismissRequest = { req.decision.complete(false) },
                 title = { Text("允许这台电脑连接？") },
                 text = { Text("请核对电脑 IP  ${req.ip}\n允许上传文件和文字，下载已共享的 ${session.files.size} 项。" +
                     if (session.plain) "\n便捷模式未加密，请仅在可信网络使用。" else "") },
@@ -486,9 +566,9 @@ private fun CrossDropMainScreen(
                 dismissButton = { TextButton(onClick = { req.decision.complete(false) }) { Text("拒绝") } })
         }
     }
-    var parts by remember { mutableStateOf<List<PendingEntry>?>(null) }
+    var parts by ui.parts
     parts?.let { entries ->
-        AlertDialog(onDismissRequest = { parts = null },title = { Text("未完成文件") },
+        FoldAlertDialog(onDismissRequest = { parts = null },title = { Text("未完成文件") },
             text = { Column {
                 Text("共 ${entries.size} 项 · 约占用 ${formatBytes(entries.sumOf { it.occupied })}。超过 24 小时的断点将在下次启动时尝试清理。")
                 LazyColumn(Modifier.heightIn(max = 300.dp)) {
@@ -512,11 +592,11 @@ private fun CrossDropMainScreen(
                 }
             } },confirmButton = { TextButton(onClick = { parts = null }) { Text("完成") } })
     }
-    val activeTransferCount = records.count {
-        it.status == TransferStatus.TRANSFERRING || it.status == TransferStatus.PENDING
-    }
 
-    Scaffold(
+
+    TransferShell(
+        tab = currentTab, queued = queuedFiles.size, active = activeTransferCount,
+        select = { externalTabFlow.value = it },
         topBar = {
             TopAppBar(
                 title = {
@@ -540,80 +620,37 @@ private fun CrossDropMainScreen(
                 )
             )
         },
-        bottomBar = {
-            NavigationBar(containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
-                NavigationBarItem(
-                    selected = currentTab == 0,
-                    onClick = { currentTab = 0; externalTabFlow.value = 0 },
-                    icon = {
-                        BadgedBox(badge = {
-                            if (queuedFiles.isNotEmpty()) Badge { Text("${queuedFiles.size}") }
-                        }) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送")
-                        }
-                    },
-                    label = { Text("发送") }
+    ) {
+        if (!statusBanner.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = statusBanner!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.weight(1f).heightIn(max = 80.dp).verticalScroll(rememberScrollState())
                 )
-                NavigationBarItem(
-                    selected = currentTab == 1,
-                    onClick = { currentTab = 1; externalTabFlow.value = 1 },
-                    icon = {
-                        BadgedBox(badge = {
-                            if (activeTransferCount > 0) Badge { Text("$activeTransferCount") }
-                        }) {
-                            Icon(Icons.Default.Download, contentDescription = "接收")
-                        }
-                    },
-                    label = { Text("接收") }
-                )
-                NavigationBarItem(
-                    selected = currentTab == 2,
-                    onClick = { currentTab = 2; externalTabFlow.value = 2 },
-                    icon = { Icon(Icons.Default.WifiTethering, contentDescription = "无网直连") },
-                    label = { Text("无网直连") }
-                )
-                NavigationBarItem(
-                    selected = currentTab == 3,
-                    onClick = { currentTab = 3; externalTabFlow.value = 3 },
-                    icon = { Icon(Icons.Default.Computer, contentDescription = "网页互传") },
-                    label = { Text("网页互传") }
-                )
-            }
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            if (!statusBanner.isNullOrBlank()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.primaryContainer)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = statusBanner!!,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.weight(1f)
+                IconButton(onClick = { app.engine.clearBanner() }) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "关闭提示",
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer
                     )
-                    IconButton(onClick = { app.engine.clearBanner() }) {
-                        Icon(
-                            Icons.Default.Close,
-                            contentDescription = "关闭提示",
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
                 }
             }
+        }
 
-            Box(modifier = Modifier.weight(1f)) {
+        VerificationStatus(app.engine)
+        Box(modifier = Modifier.weight(1f)) {
+            tabState.SaveableStateProvider(currentTab) {
                 when (currentTab) {
                     0 -> SendTab(
                         localIp = localIp,
@@ -636,7 +673,7 @@ private fun CrossDropMainScreen(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                             )
                         },
-                        onPickApps = { showAppsPicker = true },
+                        onPickApps = { ui.picker = AppPickerState() },
                         onPendingTextChange = { pendingTextFlow.value = it },
                         onPasteClipboard = {
                             val clip = onReadClipboard()
@@ -653,24 +690,28 @@ private fun CrossDropMainScreen(
                         onManualConnect = { ip, port ->
                             app.engine.connectManualIp(ip, port) {}
                         },
-                        onSendFilesToPeer = { requestSend(it,null) },
-                        onSendTextToPeer = { peer, text -> requestSend(peer,text) },
-                        onJumpHotspotDirect = { currentTab = 2; externalTabFlow.value = 2 },
-                        onJumpWebTransfer = { currentTab = 3; externalTabFlow.value = 3 }
+                        onSendFilesToPeer = { requestSend(listOf(it),null) },
+                        onSendTextToPeer = { peer, text -> requestSend(listOf(peer),text) },
+                        chosen = ui.chosen,
+                        onChoose = { ui.chosen = it },
+                        onSendMany = ::requestSend,
+                        onJumpHotspotDirect = { externalTabFlow.value = 2 },
+                        onJumpWebTransfer = { externalTabFlow.value = 3 }
                     )
 
                     1 -> ReceiveTab(
                         pin = app.engine.deviceId,
                         onRetryFailed = { app.engine.retryFailed() },
                         onResumeAll = app.engine::resumeAll,
-                        onPauseAll = { scope.launch(Dispatchers.IO) { app.engine.pauseAll() } },
+                        onPauseAll = { ui.viewModelScope.launch(Dispatchers.IO) { app.engine.pauseAll() } },
                         deviceName = deviceName,
                         localIp = localIp,
                         port = serverPort,
                         destinationLabel = settings.destination.description,
                         onOpenFolder = ::openFolder,
                         trustedCount = trustedDevices.size,
-                        records = records,
+                        records = app.engine.records.collectAsStateWithLifecycle().value,
+                        summary = app.engine.overview.collectAsStateWithLifecycle().value,
                         onOpenSettings = { showSettings = true },
                         onOpenReceivedFile = { record ->
                             if (record.fileName.endsWith(".apks",true)) {
@@ -695,12 +736,27 @@ private fun CrossDropMainScreen(
                                 onShowToast("无法打开链接：$url")
                             }
                         },
-                        onPauseRecord = { id -> scope.launch(Dispatchers.IO) { app.engine.pauseTransfer(id) } },
-                        onCancelBatch = { id -> scope.launch(Dispatchers.IO) { app.engine.cancelBatch(id) } },
-                        onCancelRecord = { id -> scope.launch(Dispatchers.IO) { app.engine.cancelTransfer(id) } },
-                        onCancelAll = { scope.launch(Dispatchers.IO) { app.engine.cancelAllActiveTransfers() } },
+                        onPauseRecord = { id -> ui.viewModelScope.launch(Dispatchers.IO) { app.engine.pauseTransfer(id) } },
+                        onCancelBatch = { id -> ui.viewModelScope.launch(Dispatchers.IO) { app.engine.cancelBatch(id) } },
+                        onCancelRecord = { id -> ui.viewModelScope.launch(Dispatchers.IO) { app.engine.cancelTransfer(id) } },
+                        onCancelAll = { ui.viewModelScope.launch(Dispatchers.IO) { app.engine.cancelAllActiveTransfers() } },
                         onRetryRecord = { app.engine.retryTransfer(it) },
                         onDeleteRecord = { app.engine.deleteRecord(it) },
+                        onRequeue = { row ->
+                            val message = row.textContent
+                            if (message != null) {
+                                if (pendingTextFlow.compareAndSet("", message) || pendingTextFlow.value == message)
+                                    externalTabFlow.value = 0
+                                else onShowToast("已有待发文字，请先处理草稿")
+                            } else ui.viewModelScope.launch {
+                                val added = withContext(Dispatchers.IO) {
+                                    val file = app.fileStorage.fromHistory(row) ?: return@withContext null
+                                    app.engine.addQueuedFiles(listOf(file))
+                                }
+                                if (added == null) app.engine.setBanner("原文件已变更、不可读或授权已过期，请重新选择")
+                                else externalTabFlow.value = 0
+                            }
+                        },
                         onClearCompleted = { app.engine.clearCompletedRecords() }
                     )
 
@@ -717,14 +773,14 @@ private fun CrossDropMainScreen(
                         activeHotspot = activeHotspot,
                         hotspotError = hotspotError,
                         clientState = clientState,
-                        onStartHotspot = { requestHotspot(null) },
+                        onStartHotspot = { requestHotspot(HotspotRequest.Create) },
                         onStopHotspot = {
                             app.hotspotManager.stopLocalHotspot()
                             app.engine.clearDirectToken()
                         },
                         onStartQrScan = { openQrScannerWithPermission() },
                         onDisconnectClient = { app.hotspotManager.disconnectFromHotspot() },
-                        onGoPickFiles = { currentTab = 0; externalTabFlow.value = 0 }
+                        onGoPickFiles = { externalTabFlow.value = 0 }
                     )
 
                     3 -> WebTransferTab(
@@ -735,11 +791,11 @@ private fun CrossDropMainScreen(
                         webEnabled = webEnabled,
                         queuedFiles = queuedFiles,
                         onToggleWeb = { enabled,only,plain ->
-                            scope.launch(Dispatchers.IO) { app.engine.setWebPortalEnabled(enabled,only,plain) }
+                            ui.viewModelScope.launch(Dispatchers.IO) { app.engine.setWebPortalEnabled(enabled,only,plain) }
                         },
                         onPublish = app.engine::publishWeb,
                         onRefreshIp = { app.engine.refreshLocalIp() },
-                        onGoPickFiles = { currentTab = 0; externalTabFlow.value = 0 },
+                        onGoPickFiles = { externalTabFlow.value = 0 },
                         onCopyUrl = { url -> onCopyToClipboard("极速互传网址", url) }
                     )
                 }
@@ -765,24 +821,30 @@ private fun CrossDropMainScreen(
             checkingFolder = checkingFolder,
             onManageParts = {
                 showSettings = false
-                scope.launch { parts = withContext(Dispatchers.IO) { app.engine.partials() } }
+                ui.viewModelScope.launch { parts = withContext(Dispatchers.IO) { app.engine.partials() } }
             },
             onRemoveTrustedDevice = { app.engine.removeTrustedDevice(it) },
+            onAutomatic = app.engine::setAutoReceive,
             onDismiss = { showSettings = false }
         )
     }
 
-    if (showAppsPicker) {
+    ui.picker?.let { picker ->
         InstalledAppsPickerDialog(
             provider = app.installedAppsProvider,
+            state = picker,
+            scope = ui.viewModelScope,
             onConfirm = { files ->
-                showAppsPicker = false
-                if (files.isNotEmpty()) {
+                if (ui.picker !== picker) {
+                    // Closed while the package was being built. Do not populate a new selection.
+                    ui.viewModelScope.launch(Dispatchers.IO) { files.forEach { it.dispose() } }
+                } else {
+                    picker.close(); ui.picker = null
                     val added = app.engine.addQueuedFiles(files)
-                    onShowToast("已添加 $added 个应用安装包")
+                    Toast.makeText(app, "已添加 $added 个应用安装包", Toast.LENGTH_SHORT).show()
                 }
             },
-            onDismiss = { showAppsPicker = false }
+            onDismiss = { picker.close(); ui.picker = null }
         )
     }
 
@@ -800,24 +862,34 @@ private fun CrossDropMainScreen(
                     payload.kind == "LAN_DIRECT" -> app.engine.connectManualIp(payload.ip, payload.port, payload.pin) { peer ->
                         if (peer != null) externalTabFlow.value = 0
                     }
-                    else -> requestHotspot(payload)
+                    else -> requestHotspot(HotspotRequest.Join(payload))
                 }
             },
             onDismiss = { showQrScanner = false }
         )
     }
 
-    pendingOffer?.let { offer ->
+    val offer = pendingOffer
+    if (offer != null && incoming != null && incoming.id == offer.offerId) {
         androidx.compose.runtime.key(offer.offerId) {
-            val preview = alternate ?: offer.preview
-            IncomingOfferDialog(offer,preview,checkingFolder,
-                onChoose = { pickFolder(offer.offerId,preview.target) },onReset = { alternate = null },
+            val selection = incoming
+            val preview = selection.alternate ?: offer.preview
+            IncomingOfferDialog(offer, selection, preview, checkingFolder,
+                reason = when {
+                    offer.browser -> ""
+                    app.engine.manualOnly -> "已启用逐次确认"
+                    offer.askLocation -> "已启用每批选择保存目录"
+                    !offer.preview.fits(offer.files) -> "默认目录不可用或空间不足"
+                    trustedDevices.any { it.deviceId == offer.senderId && !it.autoReceive } -> "已记住此设备，尚未允许自动接收"
+                    else -> ""
+                },
+                onChoose = { pickFolder(offer.offerId,preview.target) },onReset = { selection.alternate = null },
                 onUseDownloads = {
                     checkingFolder = true
-                    scope.launch {
+                    ui.viewModelScope.launch {
                         try {
                             val result = withContext(Dispatchers.IO) { offer.inspect(ReceiveTarget()) }
-                            if (app.engine.pendingOffer.value === offer) alternate = result
+                            if (app.engine.pendingOffer.value === offer) selection.alternate = result
                         } finally { checkingFolder = false }
                     }
                 })
@@ -826,15 +898,32 @@ private fun CrossDropMainScreen(
 }
 
 @Composable
-private fun IncomingOfferDialog(offer: IncomingTransferOffer, preview: SavePreview, checking: Boolean,
+private fun VerificationStatus(engine: TransferEngine) {
+    val state by engine.verification.collectAsStateWithLifecycle()
+    state?.let { value ->
+        val seconds = value.seconds
+        val eta = if (seconds == null) "正在估算" else "约 ${seconds / 60} 分 ${seconds % 60} 秒"
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+            Text("正在校验断点  ${formatBytes(value.done)} / ${formatBytes(value.total)}  ·  $eta",
+                style = MaterialTheme.typography.bodySmall)
+            androidx.compose.material3.LinearProgressIndicator(
+                progress = { (value.done.toFloat() / value.total).coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
+        }
+    }
+}
+
+@Composable
+private fun IncomingOfferDialog(offer: IncomingTransferOffer, selection: IncomingSelection, preview: SavePreview, checking: Boolean, reason: String,
                                 onChoose: () -> Unit, onReset: () -> Unit, onUseDownloads: () -> Unit) {
-    var trust by remember { mutableStateOf(false) }
-    val all = remember { offer.files.mapTo(hashSetOf()) { it.id } }
-    var selected by remember { mutableStateOf<Set<String>>(all) }
+    var trust by selection.trust
+    var automatic by selection.automatic
+    val all = selection.all
+    var selected by selection.selected
     val files = offer.files.filter { it.id in selected }
     val fits = preview.fits(files)
     val changed = preview !== offer.preview
-    AlertDialog(
+    FoldAlertDialog(
         onDismissRequest = { offer.onDecision(null,false) },
         title = { Text(when {
             offer.isTextOffer -> "接收文本"
@@ -845,6 +934,7 @@ private fun IncomingOfferDialog(offer: IncomingTransferOffer, preview: SavePrevi
             LazyColumn(Modifier.heightIn(max = 480.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 item {
                     Text("${offer.senderName} · ${offer.senderIp}",maxLines = 2)
+                    if (reason.isNotBlank()) Text(reason, style = MaterialTheme.typography.bodySmall)
                     if (!offer.browser) Text("请核对发送端设备码 ${offer.senderId.shortPin()}",
                         style = MaterialTheme.typography.labelMedium)
                 }
@@ -878,7 +968,7 @@ private fun IncomingOfferDialog(offer: IncomingTransferOffer, preview: SavePrevi
                             }.mapTo(hashSetOf()) { it.id } }) { Text("仅照片视频") }
                         }
                     }
-                    if (!offer.browser) item { TrustOption(trust) { trust = it } }
+                    if (!offer.browser) item { TrustOption(trust, automatic, { trust = it; if (!it) automatic = false }, { automatic = it; if (it) trust = true }) }
                     items(offer.files,key = { it.id }) { f ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(f.id in selected,{ yes -> selected = if (yes) selected + f.id else selected - f.id })
@@ -889,11 +979,11 @@ private fun IncomingOfferDialog(offer: IncomingTransferOffer, preview: SavePrevi
                         }
                     }
                 }
-                if (offer.isTextOffer) item { TrustOption(trust) { trust = it } }
+                if (offer.isTextOffer) item { TrustOption(trust, automatic, { trust = it; if (!it) automatic = false }, { automatic = it; if (it) trust = true }) }
             }
         },
         confirmButton = {
-            Button(onClick = { offer.onDecision(selected,trust,preview.target) },
+            Button(onClick = { offer.onDecision(selected,trust,preview.target,automatic) },
                 enabled = offer.isTextOffer || (!checking && fits && selected.isNotEmpty())) {
                 Text(when { preview.error != null -> "目录不可用"; !fits -> "空间不足"; else -> "接收" })
             }
@@ -903,9 +993,13 @@ private fun IncomingOfferDialog(offer: IncomingTransferOffer, preview: SavePrevi
 }
 
 @Composable
-private fun TrustOption(trust: Boolean, change: (Boolean) -> Unit) {
+private fun TrustOption(trust: Boolean, automatic: Boolean, change: (Boolean) -> Unit, onAuto: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Checkbox(trust,change)
-        Text("已核对设备码，以后信任此设备",style = MaterialTheme.typography.bodySmall)
+        Text("已核对设备码，记住设备，发送免确认",style = MaterialTheme.typography.bodySmall)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(automatic,onAuto)
+        Text("同时允许自动接收文件和文本",style = MaterialTheme.typography.bodySmall)
     }
 }

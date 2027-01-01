@@ -2,7 +2,7 @@ import { AboutSlint, LineEdit, TextEdit, CheckBox, ListView, ScrollView, Switch,
 export struct Item {
     key:string, title:string, desc:string, glyph:string, selected:bool,
     a:string, b:string, c:string, progress:float, active:bool, error:bool,
-    info:string, full:string, picture:image,
+    info:string, full:string, picture:image, can-requeue:bool, is-text:bool,
 }
 export global Theme {
     public function preview-scheme(night:bool){self.scheme=night ? ColorScheme.dark : ColorScheme.light;}
@@ -151,6 +151,9 @@ component Empty inherits Rectangle {
 export component MainWindow inherits Window {
     title:"极速互传"; preferred-width:1030px;preferred-height:690px;min-width:910px;min-height:590px;
     default-font-family:"Microsoft YaHei UI";default-font-size:14px;background:Theme.bg;
+    callback sync-caption();
+    private property <bool> caption-night: Theme.dark;
+    changed caption-night => { root.sync-caption(); }
     in property <image> mark;icon:mark;
     in property <image> qr;
     in property <image> preview;
@@ -181,6 +184,22 @@ export component MainWindow inherits Window {
     in property <string> confirm;
     in-out property <string> input;
     in-out property <bool> remember;
+    in-out property <bool> auto-receive;
+    in property <bool> known;
+    in property <bool> can-auto;
+    in property <bool> multi;
+    in property <bool> elevated;
+    in property <string> photo-status;
+    in property <int> photo-count;
+    private property <float> zoom: 1;
+    private property <length> pan-x;
+    private property <length> pan-y;
+    public function reset-photo() { zoom=1; pan-x=0px; pan-y=0px; }
+    function zoom-by(amount:float) {
+        zoom=clamp(zoom*amount,1,6);
+        pan-x=clamp(pan-x*amount,-root.width*(zoom - 1)/3,root.width*(zoom - 1)/3);
+        pan-y=clamp(pan-y*amount,-root.height*(zoom - 1)/3,root.height*(zoom - 1)/3);
+    }
     in property <bool> dragging;
     callback act(string,string,int);
     callback ok();
@@ -248,7 +267,8 @@ export component MainWindow inherits Window {
                         Title {text:root.summary;horizontal-stretch:1;min-width:10px;}
                         if root.queue.length>0:Action {label:"清空";quiet:true;neutral:true;hit=>{root.act("empty","",0);}}
                     }
-                    if root.queue.length==0:Empty {glyph:"\u{e898}";title:"拖入文件或文件夹";subtitle:"Ctrl + V 粘贴截图、文件或文字";}
+                    if root.elevated:Label{height:44px;wrap:word-wrap;color:Theme.warn;min-width:20px;text:"管理员权限会阻止普通窗口拖入文件。请从托盘退出，再从资源管理器双击启动。";}
+                if root.queue.length==0:Empty {glyph:"\u{e898}";title:"拖入文件或文件夹";subtitle:"也可用 Ctrl + V 粘贴截图、文件或文字";}
                     if root.queue.length>0: ListView {
                         changed content-y=>{root.first-row=max(0,floor(-self.content-y / 60px));}
                         changed visible-height=>{root.visible-rows=ceil(self.visible-height / 60px)+1;}
@@ -256,13 +276,14 @@ export component MainWindow inherits Window {
                         for data in root.queue: Entry {item:data;queue:true;hit(n)=>{root.act("queue",data.key,n);}}
                     }
                     if root.queue.length>0:Rectangle {height:42px;border-color:Theme.rule;border-width:1px;border-radius:5px;
-                        Hint {horizontal-alignment:center;text:"拖入文件或文件夹，或按 Ctrl + V 粘贴";}
+                        Hint {horizontal-alignment:center;text:"点击图片预览 · 拖入文件或按 Ctrl + V 粘贴";}
                     }
                 }
                 Rectangle {width:1px;background:Theme.rule;}
                 VerticalLayout {width:clamp((root.width - 182px)*0.36,270px,370px);padding-left:root.gap;padding-right:root.gap;padding-bottom:16px;
                     HorizontalLayout {height:root.compact ? 52px : 62px;
-                        Title {horizontal-stretch:1;text:"附近设备   "+root.devices.length;}
+                        Title {horizontal-stretch:1;min-width:60px;text:"附近设备 "+root.devices.length;}
+                        Action {label:root.multi ? "退出多选" : "多选";quiet:true;chosen:root.multi;hit=>{root.act("multi","",0);}}
                         Action {label:"刷新";glyph:"\u{e72c}";quiet:true;hit=>{root.act("refresh","",0);}}
                     }
                     if root.devices.length==0:Empty {glyph:"\u{e701}";title:root.online ? root.search-state : "未连接局域网";subtitle:root.online ? "请在同一网络的设备上打开极速互传" : "请连接 Wi-Fi 或以太网";}
@@ -296,7 +317,7 @@ export component MainWindow inherits Window {
                     Label{Tooltip{text:@markdown("\{root.full-dir}");}text:root.directory;min-width:10px;height:34px;}
                     Rule {}
                     Title{text:"信任设备";height:34px;}
-                    Hint{text:"开启自动接收后，将跳过收件确认。";height:24px;}
+                    Hint{text:root.ask-dir ? "当前设置要求每批确认保存位置" : "信任仅免发送核对，自动接收可按设备开启。";height:24px;}
                     if root.trusted.length==0:Empty{glyph:"\u{e72e}";title:"暂无信任设备";subtitle:"首次收发时可选择信任";}
                     if root.trusted.length>0:ListView {for data in root.trusted:Entry {item:data;hit(n)=>{root.act("trust",data.key,n);}}}
                 }
@@ -304,7 +325,21 @@ export component MainWindow inherits Window {
             if root.page==2:VerticalLayout {padding-left:root.gap;padding-right:root.gap;padding-bottom:10px;
                 Title{text:root.history ? "已完成的传输" : "本次运行";height:54px;}
                 if root.records.length==0:Empty{title:"还没有传输记录";subtitle:"收到的文件和文本会出现在这里";glyph:"\u{e9f9}";}
-                if root.records.length>0:ListView {for data in root.records: Entry{item:data;large:true;hit(n)=>{root.act("record",data.key,n);}}}
+                if root.records.length>0:ListView {
+                    for data in root.records: ContextMenuArea {
+                        height:86px;
+                        enabled:data.can-requeue && !Theme.blocked;
+                        Menu {
+                            if !data.is-text:MenuItem {title:"重新加入发送列表"; activated=>{root.act("record",data.key,4);}}
+                            if !data.is-text && data.a=="打开":MenuItem {title:"打开文件";activated=>{root.act("record",data.key,1);}}
+                            if !data.is-text && data.b=="目录":MenuItem {title:"打开所在文件夹";activated=>{root.act("record",data.key,2);}}
+                            if !data.is-text:MenuItem {title:"复制文件路径";activated=>{root.act("record",data.key,5);}}
+                            if data.is-text:MenuItem {title:"重新发送文本";activated=>{root.act("record",data.key,4);}}
+                            if data.is-text:MenuItem {title:"复制文本";activated=>{root.act("record",data.key,5);}}
+                        }
+                        Entry {item:data;large:true;hit(n)=>{root.act("record",data.key,n);}}
+                    }
+                }
             }
             if root.page==3:VerticalLayout {padding-left:root.gap;padding-right:root.gap;padding-top:12px;padding-bottom:12px;
                 Title {text:"本机与网络";height:46px;}
@@ -334,8 +369,8 @@ export component MainWindow inherits Window {
     if root.dragging && root.modal=="":Rectangle {background:Theme.tint;border-width:3px;border-color:Theme.accent;
         Title{text:"松开即可添加";horizontal-alignment:center;color:Theme.accent;}}
     if root.modal!="":Rectangle {background:#10192875;TouchArea{}
-        Rectangle {width:root.modal=="incoming" || root.modal=="preview" ? 612px : 518px;
-            height:min(parent.height - 28px,root.modal=="incoming" ? 540px : root.modal=="preview" ? 510px : root.modal=="editor" || root.modal=="view" || root.modal=="options" ? 420px : root.modal=="message" ? 282px : 308px);
+        Rectangle {width:root.modal=="gallery" ? min(parent.width - 60px,1100px) : root.modal=="incoming" || root.modal=="preview" ? 612px : 518px;
+            height:min(parent.height - 28px,root.modal=="gallery" ? parent.height - 48px : root.modal=="targets" ? 470px : root.modal=="incoming" ? 540px : root.modal=="preview" ? 510px : root.modal=="editor" || root.modal=="view" || root.modal=="options" ? 420px : root.modal=="message" ? 282px : 308px);
             x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
             background:Theme.bg;border-color:Theme.rule;border-width:1px;border-radius:8px;
             VerticalLayout {padding:22px;spacing:10px;
@@ -345,6 +380,30 @@ export component MainWindow inherits Window {
                 if root.modal=="about":AboutSlint{height:116px;}
                 if root.modal=="input":LineEdit{text<=>root.input;init=>{self.focus();}accepted=>{root.ok();}}
                 if root.modal=="editor"||root.modal=="view":TextEdit{text<=>root.input;init=>{self.focus();}read-only:root.modal=="view";wrap:word-wrap;vertical-stretch:1;}
+                if root.modal=="gallery":Rectangle {
+                    vertical-stretch:1;clip:true;background:Theme.soft;
+                    Image {source:root.preview;image-fit:contain;width:parent.width*root.zoom;height:parent.height*root.zoom;
+                        x:(parent.width - self.width)/2 + root.pan-x;y:(parent.height - self.height)/2 + root.pan-y;}
+                    if root.photo-status!="":Hint{text:root.photo-status;horizontal-alignment:center;}
+                    photo-area:=TouchArea {
+                        private property <length> from-x;
+                        private property <length> from-y;
+                        pointer-event(e)=>{if e.kind==PointerEventKind.down {self.from-x=root.pan-x;self.from-y=root.pan-y;}}
+                        moved=>{if self.pressed {
+                            root.pan-x=clamp(self.from-x + self.mouse-x - self.pressed-x,-self.width*(root.zoom - 1)/2,self.width*(root.zoom - 1)/2);
+                            root.pan-y=clamp(self.from-y + self.mouse-y - self.pressed-y,-self.height*(root.zoom - 1)/2,self.height*(root.zoom - 1)/2);
+                        }}
+                        double-clicked=>{if root.zoom>1 {root.reset-photo();}else {root.zoom-by(2);}}
+                        scroll-event(e)=>{root.zoom-by(e.delta-y>0px ? 1.25 : 0.8);return accept;}
+                    }
+                }
+                if root.modal=="gallery":HorizontalLayout {height:38px;spacing:10px;alignment:center;
+                    Action{overlay:true;label:"上一张";inactive:root.photo-count<2;hit=>{root.act("photo","",-1);}}
+                    Action{overlay:true;label:"缩小";inactive:root.zoom<=1;hit=>{root.zoom-by(0.8);}}
+                    Action{overlay:true;label:round(root.zoom*100)+"%";hit=>{root.reset-photo();}}
+                    Action{overlay:true;label:"放大";inactive:root.zoom>=6;hit=>{root.zoom-by(1.25);}}
+                    Action{overlay:true;label:"下一张";inactive:root.photo-count<2;hit=>{root.act("photo","",1);}}
+                }
                 if root.modal=="preview":Image {source:root.preview;image-fit:contain;vertical-stretch:1;}
                 if root.modal=="incoming":HorizontalLayout{height:34px;
                     Hint{text:root.path-label;horizontal-stretch:1;min-width:20px;Tooltip{text:@markdown("\{root.full-path}");}}
@@ -355,11 +414,18 @@ export component MainWindow inherits Window {
                     Title{text:root.selection;horizontal-stretch:1;min-width:20px;}
                     Action{overlay:true;label:root.selected-count==root.options.length ? "取消全选" : "全选";quiet:true;hit=>{root.act("all","",0);}}
                 }
-                if root.modal=="incoming"||root.modal=="options":ListView {for data in root.options:Entry{item:data;overlay:true;choose:root.modal=="incoming";hit(n)=>{root.act("option",data.key,n);}}}
-                if root.modal=="pair"||root.modal=="incoming":CheckBox{text:"信任此设备，下次发送时免核对";checked<=>root.remember;}
-                if root.receiving:Hint{text:"自动接收仍需单独开启。";height:19px;}
+                if root.modal=="incoming"||root.modal=="options"||root.modal=="targets":ListView {for data in root.options:Entry{item:data;overlay:true;choose:root.modal=="incoming";hit(n)=>{root.act("option",data.key,n);}}}
+                if (root.modal=="pair"||root.modal=="incoming"||root.modal=="targets") && !root.known:CheckBox {
+                    text:root.modal=="targets" ? "记住本次核对的设备，以后发送时免核对" : "信任此设备，以后向它发送时免核对";checked<=>root.remember;
+                    toggled=>{if !self.checked {root.auto-receive=false;}}
+                }
+                if root.receiving && root.can-auto:CheckBox {
+                    text:"以后自动接收此设备的文件和文本";checked<=>root.auto-receive;
+                    toggled=>{if self.checked {root.remember=true;}}
+                }
                 if root.modal=="pair"||root.modal=="input"||root.modal=="about":Rectangle{}
                 HorizontalLayout{alignment:end;height:36px;spacing:12px;
+                    if root.modal=="gallery":Action {overlay:true;danger:true;label:"从待发列表移除";hit=>{root.act("photo","",2);}}
                     Action {overlay:true;focus-on-open:root.modal!="editor" && root.modal!="view" && root.modal!="input" && root.modal!="preview";label:root.receiving ? "拒绝" : root.confirm=="" ? "关闭" : "取消";hit=>{root.act("dismiss","",0);}}
                     if root.confirm!="":Action {overlay:true;primary:true;focus-on-open:root.modal=="preview";inactive:root.modal=="incoming" && (root.selected-count==0 || !root.space-ready);label:root.confirm;hit=>{root.ok();}}
                 }

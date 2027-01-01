@@ -29,7 +29,7 @@ fn main() {
         .set_icon(&icon)
         .set("FileDescription", "极速互传")
         .set("ProductName", "极速互传")
-        .set("ProductVersion", "1.0.2")
+        .set("ProductVersion", "1.0.4")
         .compile()
         .unwrap();
     slint_build::compile_with_config(

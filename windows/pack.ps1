@@ -10,7 +10,7 @@ if ([string]::IsNullOrWhiteSpace($Runtime)) {
 if ([string]::IsNullOrWhiteSpace($Runtime) -or !(Test-Path -LiteralPath $Runtime)) {
     throw '未找到 x64 vcruntime140.dll，请通过 -Runtime 参数指定路径。'
 }
-$name='CrossDrop_Windows_x64_v1.0.2'
+$name='CrossDrop_Windows_x64_v1.0.4'
 $destination=Join-Path (Split-Path $PSScriptRoot) "$name.zip"
 if(Test-Path -LiteralPath $destination){throw '已有同名发布包，请先确认版本。'}
 $remap = @("--remap-path-prefix=$PSScriptRoot=/src")

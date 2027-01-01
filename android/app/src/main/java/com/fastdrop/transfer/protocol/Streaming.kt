@@ -88,6 +88,11 @@ data class PendingEntry(val key: String, val uri: String, val path: String, val 
 
 class PendingFiles(private val sink: PlatformFileSink) {
     private val active = ConcurrentHashMap.newKeySet<String>()
+    private val checking = VerificationTracker()
+    val verification get() = checking.progress
+    private fun inspectPrefix(item: PendingEntry) = checking.track(item.key, item.progress) { report ->
+        verifyPrefix(sink, item, ledger(item.key), report)
+    }
     private val verified = ConcurrentHashMap<String,Pair<PendingEntry,String>>()
     private val folder get() = sink.stagingDir.apply { mkdirs() }
     private fun key(peer: String, meta: FileMeta, target: ReceiveTarget) =
@@ -156,9 +161,9 @@ class PendingFiles(private val sink: PlatformFileSink) {
         val id = item.key
         synchronized(this) { check(active.add(id)) { "该文件正在校验或接收" } }
         try {
-            if (read(entry(id)) != item) return 0
+            check(read(entry(id)) == item) { "断点已变化，请重试" }
             val before = sink.versionOf(item.uri)
-            val valid = verifyPrefix(sink,item,ledger(id))
+            val valid = inspectPrefix(item)
             check(before == null || before == sink.versionOf(item.uri)) { "校验时文件已变化，请重试" }
             val checked = item.copy(progress = valid.bytes,boundary = valid.boundary,hasLedger = true)
             if (checked != item) save(checked)
@@ -173,6 +178,11 @@ class PendingFiles(private val sink: PlatformFileSink) {
         try {
             val old = if (f.isFile) read(f) else null
             if (offset == 0L && old != null) {
+                // Another transfer or a temporarily missing provider may have recovered.
+                if (old.progress > 0 && (old.hasLedger || old.progress == BLOCK_SIZE.toLong()) &&
+                    candidate(peer,meta,target) != null) {
+                    error("存在更新的断点，已保留，请重试续传")
+                }
                 sink.discardPending(old.uri)
                 forget(key)
             }
@@ -181,7 +191,7 @@ class PendingFiles(private val sink: PlatformFileSink) {
                 require(!web && old != null && old.progress == offset && offset % BLOCK_SIZE == 0L)
                 val checked = verified.remove(key)
                 if (checked == null || checked.first != old || checked.second != sink.versionOf(old.uri)) {
-                    val valid = verifyPrefix(sink,old,ledger(key))
+                    val valid = inspectPrefix(old)
                     if (valid.bytes != offset) {
                         if (valid.bytes == 0L) {
                             sink.discardPending(old.uri)
@@ -191,10 +201,7 @@ class PendingFiles(private val sink: PlatformFileSink) {
                     }
                 }
                 sink.reopen(meta,old.uri,offset) ?: run {
-                    if (target.custom) error("无法续写自定义目录，已保留断点，请重新授权")
-                    sink.discardPending(old.uri)
-                    forget(key)
-                    error("当前存储不支持续写，请重新传输")
+                    error("暂时无法续写，已保留断点，请检查接收目录和权限后重试")
                 }
             } else sink.createAt(target,meta)
             var checkpoint = offset

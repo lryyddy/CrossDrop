@@ -69,6 +69,7 @@ class FastDropApp : Application() {
     }
     private val promotionFailed = AtomicBoolean(false)
     private val policy = StandbyPolicy()
+    private val offerAlert by lazy { com.fastdrop.transfer.platform.OfferAlert(this) }
     @Volatile private var status = ""
     @Volatile private var listening = false
     @Volatile private var seen = false
@@ -102,6 +103,7 @@ class FastDropApp : Application() {
         val failed = promotionFailed.getAndSet(false)
         if (failed) lastNotice = ""
         if (stopRequested.getAndSet(false)) {
+            offerAlert.update(null)
             settingsStore.updateSettings { it.copy(standbyEnabled = false) }
             engine.cancelAllActiveTransfers()
             engine.setWebPortalEnabled(false)
@@ -124,8 +126,10 @@ class FastDropApp : Application() {
         val linked = client is HotspotClientState.Connected || client is HotspotClientState.Connecting
         val busy = engine.isBusyTransferring.value
         val active = busy || linked || engine.hotspotActive.value || engine.webPortalEnabled.value
-        val waiting = engine.pendingOffer.value != null
+        val offer = engine.pendingOffer.value
+        val waiting = offer != null
         val decision = policy.evaluate(now,visible,settings.standbyEnabled,settings.standbyMinutes,active,waiting)
+        offerAlert.update(offer?.offerId?.takeIf { decision.offerAlert })
         policy.nextCheckMs?.let(::schedule)
         engine.setDiscoveryVisible(visible)
         if (decision.listen && !listening && (visible || active)) {
@@ -172,6 +176,7 @@ class FastDropApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        offerAlert.clearStale()
         lifecycle.launch { runCatching { crashLogs?.clean() } }
         settingsStore = AppSettingsStore(this)
         fileStorage = AndroidFileStorage(

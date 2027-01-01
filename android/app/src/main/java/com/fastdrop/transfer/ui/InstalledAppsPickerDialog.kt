@@ -15,14 +15,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -44,40 +47,77 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import android.graphics.Bitmap
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import com.fastdrop.transfer.platform.InstalledAppItem
 import com.fastdrop.transfer.platform.InstalledAppsProvider
 import com.fastdrop.transfer.protocol.SendableFile
 import com.fastdrop.transfer.protocol.formatBytes
 
+internal class AppPickerState {
+    val includeSystem = mutableStateOf(false)
+    val query = mutableStateOf("")
+    val exporting = mutableStateOf(false)
+    val failure = mutableStateOf("")
+    val exportBase = mutableStateOf(false)
+    val selectedPackages = mutableStateListOf<String>()
+    var apps by mutableStateOf<List<InstalledAppItem>>(emptyList())
+        private set
+    var loading by mutableStateOf(true)
+        private set
+    private var scan: kotlinx.coroutines.Job? = null
+    val icons = object : LinkedHashMap<String, Bitmap>(48, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?) = size > 48
+    }
+
+    fun load(scope: kotlinx.coroutines.CoroutineScope, provider: InstalledAppsProvider) {
+        if (scan != null) return
+        scan = scope.launch {
+            try {
+                apps = provider.loadInstalledApps(includeSystemApps = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failure.value = "无法读取已安装应用，请重新打开列表"
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    fun close() {
+        scan?.cancel()
+        icons.clear()
+    }
+}
+
 @Composable
-fun InstalledAppsPickerDialog(
+internal fun InstalledAppsPickerDialog(
+    state: AppPickerState,
+    scope: kotlinx.coroutines.CoroutineScope,
     provider: InstalledAppsProvider,
     onConfirm: (List<SendableFile>) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var includeSystem by remember { mutableStateOf(false) }
-    var query by remember { mutableStateOf("") }
-    var loading by remember { mutableStateOf(true) }
-    var apps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-    var exporting by remember { mutableStateOf(false) }
-    var failure by remember { mutableStateOf("") }
-    var exportBase by remember { mutableStateOf(false) }
-    val selectedPackages = remember { mutableStateListOf<String>() }
-
-    LaunchedEffect(includeSystem) {
-        loading = true
-        apps = provider.loadInstalledApps(includeSystemApps = includeSystem)
-        loading = false
+    var includeSystem by state.includeSystem
+    var query by state.query
+    val loading = state.loading
+    val apps = remember(state.apps, includeSystem) {
+        if (includeSystem) state.apps else state.apps.filterNot { it.isSystemApp }
     }
+    var exporting by state.exporting
+    var failure by state.failure
+    var exportBase by state.exportBase
+    val selectedPackages = state.selectedPackages
+
+    LaunchedEffect(state) { state.load(scope, provider) }
 
     val filtered = remember(apps, query) {
         val q = query.trim().lowercase()
@@ -87,19 +127,22 @@ fun InstalledAppsPickerDialog(
         }
     }
 
-    val hasSelectedSplitApk = remember(apps, selectedPackages.size) {
-        apps.any { selectedPackages.contains(it.packageName) && it.isSplitApk }
+    val chosenCount by remember(apps, state) {
+        derivedStateOf { apps.count { it.packageName in selectedPackages } }
     }
-
-    Dialog(
+    val hasSelectedSplitApk by remember(apps, state) {
+        derivedStateOf { apps.any { it.isSplitApk && it.packageName in selectedPackages } }
+    }
+    FoldDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.94f)
+                .widthIn(max = 1024.dp)
+                .fillMaxWidth(0.96f)
                 .fillMaxHeight(0.86f),
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(16.dp),
             color = MaterialTheme.colorScheme.surface
         ) {
             Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
@@ -109,7 +152,8 @@ fun InstalledAppsPickerDialog(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "选择已安装应用 (直发 APK)",
+                        text = "选择已安装应用",
+                        modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -118,60 +162,81 @@ fun InstalledAppsPickerDialog(
                     }
                 }
 
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("搜索应用名称或包名") },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp)
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(286.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Text(
-                        text = "共 ${filtered.size} 个应用（也可在桌面长按应用→分享→选极速互传）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("系统应用", style = MaterialTheme.typography.labelMedium)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Switch(checked = includeSystem, onCheckedChange = { includeSystem = it })
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Column {
+                            OutlinedTextField(
+                                value = query,
+                    readOnly = exporting,
+                                onValueChange = { query = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                placeholder = { Text("搜索应用名称或包名") },
+                                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp)
+                            )
+
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "共 ${filtered.size} 个应用",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("系统应用", style = MaterialTheme.typography.labelMedium)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Switch(checked = includeSystem, enabled = !exporting, onCheckedChange = { includeSystem = it })
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(8.dp))
+                            HorizontalDivider()
+                        }
                     }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-                HorizontalDivider()
-
-                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    if (loading) {
-                        CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                    if (loading || filtered.isEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
+                                if (loading) CircularProgressIndicator()
+                                else Text("没有匹配的应用")
+                            }
+                        }
                     } else {
-                        LazyColumn(modifier = Modifier.fillMaxSize()) {
-                            items(filtered, key = { it.packageName }) { item ->
+                        items(filtered, key = { it.packageName }) { item ->
+                            Column {
                                 val checked = selectedPackages.contains(item.packageName)
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable {
+                                        .clickable(enabled = !exporting) {
                                             if (checked) selectedPackages.remove(item.packageName)
                                             else selectedPackages.add(item.packageName)
                                         }
                                         .padding(vertical = 10.dp, horizontal = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    if (item.iconBitmap != null) {
+                                    val icon = produceState<Bitmap?>(
+                                        state.icons[item.packageName], state, item.packageName
+                                    ) {
+                                        if (value == null) provider.loadIcon(item.packageName)?.let {
+                                            state.icons[item.packageName] = it
+                                            value = it
+                                        }
+                                    }.value
+                                    if (icon != null) {
                                         Image(
-                                            bitmap = item.iconBitmap.asImageBitmap(),
+                                            bitmap = icon.asImageBitmap(),
                                             contentDescription = item.appName,
                                             modifier = Modifier.size(40.dp)
                                         )
@@ -222,6 +287,7 @@ fun InstalledAppsPickerDialog(
                                     }
                                     Checkbox(
                                         checked = checked,
+                                        enabled = !exporting,
                                         onCheckedChange = { isChecked ->
                                             if (isChecked) {
                                                 if (!selectedPackages.contains(item.packageName)) {
@@ -238,33 +304,10 @@ fun InstalledAppsPickerDialog(
                         }
                     }
                 }
-
                 if (hasSelectedSplitApk) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(MaterialTheme.colorScheme.tertiaryContainer)
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            Icons.Default.WarningAmber,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "默认发送主包和子包（.apks）。接收方可点安装。机型或系统差异可能导致不兼容，单独主包可能无法安装。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer
-                        )
-                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(exportBase, { exportBase = it })
-                        Text("只导出拆分应用的主 APK", style = MaterialTheme.typography.bodySmall)
+                        Checkbox(exportBase, { exportBase = it }, enabled = !exporting)
+                        Text("只导出主 APK（可能无法安装）", style = MaterialTheme.typography.bodySmall)
                     }
                 }
 
@@ -272,7 +315,7 @@ fun InstalledAppsPickerDialog(
                 Button(
                     onClick = {
                         val chosen = apps.filter { it.packageName in selectedPackages }
-                        val baseOnly = exportBase
+                        val baseOnly = hasSelectedSplitApk && exportBase
                         exporting = true
                         failure = ""
                         scope.launch {
@@ -281,11 +324,11 @@ fun InstalledAppsPickerDialog(
                             finally { exporting = false }
                         }
                     },
-                    enabled = selectedPackages.isNotEmpty() && !exporting && !loading,
+                    enabled = chosenCount > 0 && !exporting && !loading,
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text(if (exporting) "正在准备安装包…" else if (failure.isNotEmpty()) failure else "添加到发送列表（已选 ${selectedPackages.size} 个）")
+                    Text(if (exporting) "正在准备安装包…" else if (failure.isNotEmpty()) failure else "添加到发送列表（已选 $chosenCount 个）")
                 }
             }
         }

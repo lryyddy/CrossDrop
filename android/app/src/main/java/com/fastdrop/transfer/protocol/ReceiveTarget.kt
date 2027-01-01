@@ -27,7 +27,7 @@ data class ReceiveTarget(val tree: String = "", val label: String = "Download/æž
     }
 }
 
-data class ReceiveChoice(val ids: Set<String>, val target: ReceiveTarget)
+data class ReceiveChoice(val ids: Set<String>, val target: ReceiveTarget, val autoReceive: Boolean = false)
 data class VolumeSpace(val volume: String, val available: Long) {
     val usable get() = (available - RESERVE).coerceAtLeast(0L)
 }

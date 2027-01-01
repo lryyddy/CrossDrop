@@ -83,8 +83,12 @@ internal class SafDirectories(private val context: Context) {
     }.getOrDefault(false)
     fun canResume(uri: String,position: Long): Boolean = try {
         val d = docs(uri)
-        d.temporary(uri) && d.size(uri) >= position
-    } catch (_: FileNotFoundException) { false } catch (e: Exception) { throw friendly(e) }
+        d.temporary(uri) && d.size(uri).also { require(it >= 0) { RESELECT } } >= position
+    } catch (_: FileNotFoundException) {
+        // A removed card or revoked grant can look like a missing child.
+        docs(uri).validate()
+        false
+    } catch (e: Exception) { throw friendly(e) }
     fun verify(uri: String,position: Long,boundary: String): Boolean = try {
         val fd = resolver.openFileDescriptor(uri.toUri(),"r") ?: error(RESELECT)
         ParcelFileDescriptor.AutoCloseInputStream(fd).use { verifyCheckpoint(it,position,boundary) }
@@ -216,7 +220,10 @@ internal class SafDirectories(private val context: Context) {
             } ?: error(RESELECT)
         }
         override fun name(uri: String) = resolver.query(uri.toUri(),arrayOf(Document.COLUMN_DISPLAY_NAME),
-            null,null,null)?.use { if (it.moveToFirst()) it.getString(0) else throw FileNotFoundException() } ?: error(RESELECT)
+            null,null,null)?.use {
+                check(!it.extras.getBoolean(DC.EXTRA_LOADING, false) && it.extras.getString(DC.EXTRA_ERROR) == null)
+                if (it.moveToFirst()) it.getString(0) else throw FileNotFoundException()
+            } ?: error(RESELECT)
         fun temporary(uri: String) = tempPattern.matches(name(uri))
         override fun mkdir(parent: String,name: String) =
             DC.createDocument(resolver,parent.toUri(),Document.MIME_TYPE_DIR,name)?.toString() ?: error(RESELECT)

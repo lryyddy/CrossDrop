@@ -73,6 +73,7 @@ fn full_disk_falls_back_and_only_receives_selection() -> Result<()> {
             chosen: HashSet::from([small.id.clone()]),
             dir: dir.clone(),
             trust: false,
+            auto_receive: false,
         }))
         .unwrap();
     }
@@ -125,6 +126,7 @@ fn unavailable_destination_can_change_for_one_batch_and_text_never_checks_disk()
             chosen: HashSet::from([m.id.clone()]),
             dir: other.clone(),
             trust: false,
+            auto_receive: false,
         }))
         .unwrap();
     }
@@ -166,6 +168,7 @@ fn reservations_follow_active_bytes_and_reject_overcommit() -> Result<()> {
         chosen: HashSet::from([n.id]),
         dir,
         trust: false,
+        auto_receive: false,
     };
     assert!(app.register(&o, &selected, &mut plan)?.is_none());
     assert_eq!(app.sessions.get_lock().len(), 1);
@@ -204,6 +207,7 @@ fn preview_reuses_verified_resume_and_keeps_old_folder() -> Result<()> {
         chosen: HashSet::from([m.id.clone()]),
         dir,
         trust: false,
+        auto_receive: false,
     };
     let resp = app.register(&offer, &d, plan.as_mut().unwrap())?.unwrap();
     assert_eq!(resp["offsets"][&m.id], BLOCK);

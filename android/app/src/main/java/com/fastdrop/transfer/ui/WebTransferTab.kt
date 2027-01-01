@@ -1,20 +1,17 @@
 package com.fastdrop.transfer.ui
 
-import androidx.compose.foundation.Image
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Computer
@@ -37,10 +34,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.fastdrop.transfer.platform.QrCodeUtils
 import com.fastdrop.transfer.protocol.SendableFile
 
 @Composable
@@ -57,22 +52,16 @@ fun WebTransferTab(
     onGoPickFiles: () -> Unit,
     onCopyUrl: (String) -> Unit
 ) {
-    var uploadOnly by remember { androidx.compose.runtime.mutableStateOf(false) }
+    var uploadOnly by rememberSaveable { androidx.compose.runtime.mutableStateOf(false) }
     var plain by remember(session) { androidx.compose.runtime.mutableStateOf(session?.plain == true) }
     val shared = session?.sharedCount?.collectAsStateWithLifecycle()?.value ?: 0
     val paired = session?.pairedAddress?.collectAsStateWithLifecycle()?.value.orEmpty()
     val webUrl = remember(localIp, port, plain) {
         if (!localIp.isNullOrBlank() && port != 0) "${if (plain) "http" else "https"}://$localIp:$port" else null
     }
-    val qrBitmap = remember(webUrl, webEnabled) {
-        if (webEnabled && webUrl != null) QrCodeUtils.generateQrBitmap(webUrl, 520) else null
-    }
+    val qrBitmap = rememberQrBitmap(QrSlot.WEB, webUrl.takeIf { webEnabled }, 520)
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
+    TransferPanes(firstFraction = .52f, primary = {
         item {
             Card(
                 shape = RoundedCornerShape(12.dp),
@@ -88,7 +77,7 @@ fun WebTransferTab(
                             Icon(Icons.Default.Computer, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "网页免装互传（Windows / iPhone）",
+                                text = "网页免装互传",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -98,7 +87,7 @@ fun WebTransferTab(
 
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "默认关闭。电脑打开下方地址后，点「请求手机授权」，在手机确认即可，闲置 10 分钟自动关闭。",
+                        text = "在电脑或 iPhone 的浏览器中打开地址，点「请求手机授权」后在本机确认。闲置 10 分钟后自动关闭。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -112,7 +101,7 @@ fun WebTransferTab(
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             androidx.compose.material3.Checkbox(checked = plain,onCheckedChange = { plain = it })
-                            Text("便捷模式（HTTP，仅限可信 Wi-Fi 或热点）")
+                            Text("便捷模式（HTTP，仅限可信网络）")
                         }
                         if (plain) Text("文件、文字和凭据均不加密，可能被他人读取或篡改。请勿传输敏感内容。", color = MaterialTheme.colorScheme.error)
                     } else if (session != null) {
@@ -194,11 +183,7 @@ fun WebTransferTab(
                                         .background(Color.White)
                                         .padding(14.dp)
                                 ) {
-                                    Image(
-                                        bitmap = qrBitmap.asImageBitmap(),
-                                        contentDescription = "网页互传二维码",
-                                        modifier = Modifier.size(210.dp)
-                                    )
+                                    QrImage(qrBitmap, "网页互传二维码", qrSide(210.dp))
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text(
@@ -213,19 +198,14 @@ fun WebTransferTab(
             }
         }
 
-        item {
+    }) {
+        item(key = "right:details") {
             Card(
                 shape = RoundedCornerShape(12.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Column {
                         Text(
                             text = "网页已共享 $shared 项 · 待发 ${queuedFiles.size} 项",
                             style = MaterialTheme.typography.titleSmall,
@@ -238,12 +218,16 @@ fun WebTransferTab(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    if (session != null && !session.uploadOnly) FilledTonalButton(onClick = onPublish) {
-                        Text("更新共享")
-                    }
-                    FilledTonalButton(onClick = onGoPickFiles, shape = RoundedCornerShape(10.dp)) {
-                        Text("去添加")
+                    Spacer(Modifier.height(12.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (session != null && !session.uploadOnly) {
+                            FilledTonalButton(onClick = onPublish, modifier = Modifier.weight(1f)) {
+                                Text("更新共享")
+                            }
+                        }
+                        FilledTonalButton(onClick = onGoPickFiles, modifier = Modifier.weight(1f)) {
+                            Text("添加文件")
+                        }
                     }
                 }
             }

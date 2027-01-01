@@ -63,6 +63,10 @@ pub(super) fn read_paste(cache: PathBuf) -> Result<Paste> {
 
 // Only local JPEG/PNG sources supplied by the user. No remote metadata, history or file cache.
 fn decode(src: &Source) -> Option<image::RgbaImage> {
+    decode_image(src, false)
+}
+fn decode_image(src: &Source, full: bool) -> Option<image::RgbaImage> {
+    let input_limit = if full { 48u64 << 20 } else { 12u64 << 20 };
     let name = shown(&src.path);
     let drive = name.as_bytes().get(..3)?;
     if !drive[0].is_ascii_alphabetic() || &drive[1..] != b":\\" {
@@ -75,42 +79,104 @@ fn decode(src: &Source) -> Option<image::RgbaImage> {
     let meta = fs::symlink_metadata(&src.path).ok()?;
     if !meta.is_file()
         || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || meta.len() > 12 << 20
+        || meta.len() > input_limit
     {
         return None;
     }
-    let mut reader =
-        image::ImageReader::new(BufReader::new(File::open(&src.path).ok()?.take(12 << 20)))
-            .with_guessed_format()
-            .ok()?;
+    let mut reader = image::ImageReader::new(BufReader::new(
+        File::open(&src.path).ok()?.take(input_limit),
+    ))
+    .with_guessed_format()
+    .ok()?;
     if !matches!(
         reader.format(),
-        Some(image::ImageFormat::Jpeg | image::ImageFormat::Png)
+        Some(
+            image::ImageFormat::Jpeg
+                | image::ImageFormat::Png
+                | image::ImageFormat::Gif
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Bmp
+        )
     ) {
         return None;
     }
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(64 << 20);
+    let edge = if full { 16384 } else { 8192 };
+    limits.max_image_width = Some(edge);
+    limits.max_image_height = Some(edge);
+    limits.max_alloc = Some(if full { 176 << 20 } else { 64 << 20 });
     reader.limits(limits);
     use image::ImageDecoder;
     let mut decoder = reader.into_decoder().ok()?;
     let (w, h) = decoder.dimensions();
     if w == 0
         || h == 0
-        || u64::from(w) * u64::from(h) > 13_000_000
-        || decoder.total_bytes() > 52 << 20
+        || u64::from(w) * u64::from(h) > if full { 36_000_000 } else { 13_000_000 }
+        || decoder.total_bytes() > if full { 148 << 20 } else { 52 << 20 }
     {
         return None;
     }
     let orientation = decoder.orientation().ok();
     let image = image::DynamicImage::from_decoder(decoder).ok()?;
-    let mut image = image.thumbnail(100, 80);
+    let (x, y) = if full {
+        fit(w, h, 2048, 2048)
+    } else {
+        fit(w, h, 100, 80)
+    };
+    let mut image = if x == w && y == h {
+        image
+    } else {
+        image.thumbnail(x, y)
+    };
     if let Some(o) = orientation {
         image.apply_orientation(o)
     }
     Some(image.into_rgba8())
+}
+
+// A single decoder and a bounded output slot. Skip superseded requests on rapid navigation.
+pub(super) struct Gallery {
+    requests: mpsc::Sender<Source>,
+    ready: mpsc::Receiver<(String, Option<image::RgbaImage>)>,
+    pub(super) current: String,
+}
+impl Gallery {
+    pub(super) fn new() -> Self {
+        let (requests, rx) = mpsc::channel::<Source>();
+        let (tx, ready) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let source = rx.try_iter().last().unwrap_or(first);
+                let frame = decode_image(&source, true);
+                if tx.send((source.meta.id, frame)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            requests,
+            ready,
+            current: String::new(),
+        }
+    }
+    pub(super) fn load(&mut self, source: &Source) {
+        self.current = source.meta.id.clone();
+        let _ = self.requests.send(source.clone());
+    }
+    pub(super) fn tick(&self, w: &MainWindow) {
+        while let Ok((key, result)) = self.ready.try_recv() {
+            if key != self.current {
+                continue;
+            }
+            match result {
+                Some(img) => {
+                    w.set_preview(rgba(&img, img.width(), img.height()));
+                    w.set_photo_status("".into());
+                }
+                None => w.set_photo_status("无法预览，图片过大、格式不支持或文件已失效".into()),
+            }
+        }
+    }
 }
 
 type ResultRow = (String, Option<image::RgbaImage>);
@@ -186,8 +252,10 @@ impl Thumbnails {
         }
         let mut work = Vec::new();
         for (i, s) in queue.iter().enumerate().take(end).skip(first) {
-            if !matches!(s.meta.mime_type.as_str(), "image/jpeg" | "image/png")
-                || s.meta.size > 12 << 20
+            if !matches!(
+                s.meta.mime_type.as_str(),
+                "image/jpeg" | "image/png" | "image/gif" | "image/bmp" | "image/webp"
+            ) || s.meta.size > 12 << 20
                 || self.tried.contains(&s.meta.id)
             {
                 continue;

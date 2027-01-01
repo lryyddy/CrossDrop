@@ -30,6 +30,28 @@ fn display_code(s: &str) -> String {
     let digits = code(s);
     format!("{} {}", &digits[..3], &digits[3..])
 }
+// Winit delegates these non-client area colors to DWM. Older Windows
+// versions ignore unsupported attributes and keep their native title bar.
+fn sync_caption(w: &MainWindow) {
+    use slint::winit_030::winit::platform::windows::{Color, WindowExtWindows};
+    let scheme = Theme::get(w);
+    let native = |c: slint::Color| {
+        if scheme.get_hc() {
+            Color::SYSTEM_DEFAULT
+        } else {
+            Color::from_rgb(c.red(), c.green(), c.blue())
+        }
+    };
+    let bg = native(scheme.get_bg());
+    let ink = native(scheme.get_ink());
+    let border = native(scheme.get_rule());
+    w.window().with_winit_window(|window| {
+        window.set_title_background_color(Some(bg));
+        window.set_title_text_color(ink);
+        window.set_border_color(Some(border));
+    });
+}
+
 fn apply_contrast(w: &MainWindow) {
     use windows_sys::Win32::{
         Graphics::Gdi::*,
@@ -60,6 +82,7 @@ fn apply_contrast(w: &MainWindow) {
         scheme.set_highlighted(color(COLOR_HIGHLIGHTTEXT));
     }
     scheme.set_hc(high);
+    sync_caption(w);
 }
 fn file_row(m: &Meta, selected: bool, incoming: bool) -> Item {
     let glyph = if incoming {
@@ -190,11 +213,14 @@ fn open_dialog(w: &MainWindow, kind: &str, title: &str, body: &str, button: &str
     w.set_body(body.into());
     w.set_confirm(button.into());
     w.set_remember(false);
+    w.set_auto_receive(false);
+    w.set_known(false);
     w.set_input("".into());
     w.set_modal(kind.into());
 }
 fn display(w: &MainWindow) {
     let _ = w.show();
+    apply_contrast(w);
     w.window().with_winit_window(|x| {
         x.set_minimized(false);
         x.focus_window();
@@ -247,7 +273,9 @@ struct View {
     rx: mpsc::Receiver<Event>,
     queue: Vec<Source>,
     message: Option<String>,
-    selected: String,
+    selected: Vec<String>,
+    multi: bool,
+    reviewing: Vec<Peer>,
     devices: Vec<Item>,
     trust: Vec<Item>,
     prompt: String,
@@ -258,6 +286,7 @@ struct View {
     open: PathBuf,
     action: String,
     shot: Option<Source>,
+    gallery: Option<media::Gallery>,
     records: Vec<Item>,
     links: HashMap<String, engine::Record>,
     cached_qr: String,
@@ -282,7 +311,9 @@ impl View {
             rx,
             queue: vec![],
             message: None,
-            selected: String::new(),
+            selected: vec![],
+            multi: false,
+            reviewing: vec![],
             devices: vec![],
             trust: vec![],
             prompt: String::new(),
@@ -293,6 +324,7 @@ impl View {
             open: PathBuf::new(),
             action: String::new(),
             shot: None,
+            gallery: None,
             records: vec![],
             links: HashMap::new(),
             cached_qr: String::new(),
@@ -373,6 +405,66 @@ impl View {
         w.set_page(0);
         Ok(())
     }
+    fn photo(&mut self, w: &MainWindow, key: &str, delta: i32) -> Result<()> {
+        let pictures: Vec<_> = self
+            .queue
+            .iter()
+            .filter(|s| s.meta.mime_type.starts_with("image/"))
+            .collect();
+        let Some(pos) = pictures.iter().position(|s| s.meta.id == key) else {
+            bail!("所选图片不在队列中")
+        };
+        let next = (pos as i32 + delta).rem_euclid(pictures.len() as i32) as usize;
+        let file = pictures[next];
+        self.action = "gallery".into();
+        open_dialog(
+            w,
+            "gallery",
+            &format!("图片预览   {} / {}", next + 1, pictures.len()),
+            &format!(
+                "{}  ·  {}",
+                middle(&file.meta.path(), 62),
+                size(file.meta.size)
+            ),
+            "",
+        );
+        w.set_preview(Image::default());
+        w.set_photo_status("正在读取图片…".into());
+        w.set_photo_count(pictures.len() as i32);
+        w.invoke_reset_photo();
+        self.gallery
+            .get_or_insert_with(media::Gallery::new)
+            .load(file);
+        Ok(())
+    }
+
+    fn requeue(&mut self, w: &MainWindow, r: engine::Record) -> Result<()> {
+        if let Some(text) = r.text {
+            ensure!(
+                self.message.is_none() && self.queue.is_empty(),
+                "请先处理待发内容"
+            );
+            self.selected.clear();
+            return self.editor(w, text);
+        }
+        ensure!(self.message.is_none(), "请先发送或移除当前文本");
+        if self.queue.iter().any(|s| s.path == r.path) {
+            w.set_page(0);
+            self.status("文件已在待发送列表");
+            return Ok(());
+        }
+        ensure!(
+            !r.path.starts_with(self.app.root.join("cache")),
+            "临时截图不能重复加入，请重新粘贴"
+        );
+        let tx = self.tx.clone();
+        self.status("正在检查原文件…");
+        thread::spawn(move || {
+            let _ = tx.send(Event::Added(storage::from_record(&r)));
+        });
+        Ok(())
+    }
+
     fn scan(&self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -413,50 +505,135 @@ impl View {
         w.set_input(text.into());
         Ok(())
     }
+    fn select_peer(&mut self, pin: &str, toggle: bool) {
+        if !self.multi {
+            self.selected.clear();
+        }
+        if let Some(i) = self.selected.iter().position(|p| p == pin) {
+            if toggle {
+                self.selected.remove(i);
+            }
+        } else {
+            self.selected.push(pin.to_owned());
+        }
+    }
+
     fn start(&mut self, w: &MainWindow, confirmed: bool) -> Result<()> {
-        let peer = self
-            .app
-            .network
-            .get_lock()
-            .peers
-            .get(&self.selected)
-            .cloned()
-            .context("设备已离线，请刷新后重试")?;
-        if !confirmed
-            && !self
-                .app
-                .cfg
-                .get_lock()
-                .trusted
-                .contains_key(&peer.a.device_id)
-        {
-            self.action = "send".into();
-            open_dialog(
-                w,
-                "pair",
-                "核对设备码",
-                &format!(
-                    "{}   ·   {}\n\n请确认对方显示的设备码为  {}",
-                    peer.a.device_name,
-                    peer.addr,
-                    display_code(&peer.a.device_id)
-                ),
-                "核对并发送",
+        let peers: Vec<Peer> = {
+            let net = self.app.network.get_lock();
+            self.selected
+                .iter()
+                .map(|pin| {
+                    net.peers
+                        .get(pin)
+                        .cloned()
+                        .context("所选设备已离线，请重新选择")
+                })
+                .collect::<Result<_>>()?
+        };
+        let first = peers.first().context("请选择设备")?;
+        if confirmed {
+            ensure!(
+                self.reviewing.len() == peers.len()
+                    && self
+                        .reviewing
+                        .iter()
+                        .zip(&peers)
+                        .all(|(old, p)| old.a.device_id == p.a.device_id && old.addr == p.addr),
+                "设备状态已变化，请取消后重新核对"
             );
-            return Ok(());
+        } else {
+            let cfg = self.app.cfg.get_lock();
+            let needs_check = peers
+                .iter()
+                .any(|p| !cfg.trusted.contains_key(&p.a.device_id));
+            if peers.len() > 1 {
+                let list = peers
+                    .iter()
+                    .map(|p| {
+                        let known = cfg.trusted.contains_key(&p.a.device_id);
+                        let desc = format!(
+                            "{}  ·  {} {}",
+                            p.addr.ip(),
+                            if known { "已信任" } else { "核对码" },
+                            display_code(&p.a.device_id)
+                        );
+                        item(&p.a.device_id, &p.a.device_name, &desc, icon(&p.a.platform))
+                    })
+                    .collect();
+                self.action = "send".into();
+                open_dialog(
+                    w,
+                    "targets",
+                    &format!("发送到 {} 台设备", peers.len()),
+                    &format!(
+                        "{}。{}",
+                        if self.message.is_some() {
+                            "一条文本".to_string()
+                        } else {
+                            format!("{} 个文件", self.queue.len())
+                        },
+                        if needs_check {
+                            "请逐台核对未信任设备的设备码。"
+                        } else {
+                            "请确认接收设备。"
+                        }
+                    ),
+                    "全部发送",
+                );
+                w.set_known(!needs_check);
+                w.set_options(rows(list));
+                self.reviewing = peers;
+                return Ok(());
+            }
+            if needs_check {
+                self.action = "send".into();
+                open_dialog(
+                    w,
+                    "pair",
+                    "核对设备码",
+                    &format!(
+                        "{}   ·   {}\n\n请确认对方显示的设备码为  {}",
+                        first.a.device_name,
+                        first.addr,
+                        display_code(&first.a.device_id)
+                    ),
+                    "核对并发送",
+                );
+                self.reviewing = peers;
+                return Ok(());
+            }
         }
         if confirmed && w.get_remember() {
-            self.app.trust(&peer.a.device_id, &peer.a.device_name)?
+            for p in &peers {
+                self.app.trust(&p.a.device_id, &p.a.device_name)?;
+            }
         }
         self.thumbnails.interrupt();
-        self.app
-            .send(peer, self.queue.clone(), self.message.clone())?;
+        let count = peers.len();
+        if count == 1 {
+            self.app
+                .send(first.clone(), self.queue.clone(), self.message.clone())?;
+        } else {
+            self.app
+                .send_many(peers, self.queue.clone(), self.message.clone())?;
+        }
+        self.reviewing.clear();
+        if self.multi {
+            self.multi = false;
+            self.selected.clear();
+            self.sync(w);
+        }
         self.queue.clear();
         self.message = None;
         self.update_queue(w);
         w.set_page(2);
         w.set_history(false);
-        self.status("正在等待对方确认…");
+        self.status(if count > 1 {
+            format!("已向 {count} 台设备分别发起传输")
+        } else {
+            "正在等待对方确认…".to_owned()
+        });
         Ok(())
     }
     fn incoming(&mut self, w: &MainWindow) {
@@ -475,7 +652,11 @@ impl View {
                 p.space.clone(),
             )
         };
-        let trusted = self.app.cfg.get_lock().trusted.contains_key(&sender);
+        let (trusted, auto, ask) = {
+            let cfg = self.app.cfg.get_lock();
+            let trust = cfg.trusted.get(&sender);
+            (trust.is_some(), trust.is_some_and(|t| t.1), cfg.ask_dir)
+        };
         let mut body = format!(
             "{name}   ·   {addr}   ·   {} {}",
             if trusted {
@@ -485,6 +666,14 @@ impl View {
             },
             display_code(&sender)
         );
+        let reason = match (trusted, auto, ask && !files.is_empty()) {
+            (_, _, true) => "已开启每批确认保存位置，可在设置中关闭。",
+            (false, _, _) => "首次接收或设备身份已变化，请先核对设备码。",
+            (_, false, _) => "此设备已信任，尚未开启自动接收。",
+            _ => "自动接收未完成，请检查接收目录与可用空间。",
+        };
+        body.push('\n');
+        body.push_str(reason);
         self.incoming_files = files;
         self.file_index = self
             .incoming_files
@@ -508,6 +697,10 @@ impl View {
             "接收",
         );
         w.set_receiving(true);
+        w.set_known(trusted);
+        w.set_remember(trusted);
+        w.set_auto_receive(false);
+        w.set_can_auto(!auto);
         self.select_all(w, true);
         self.show_path(w);
         display(w);
@@ -582,6 +775,7 @@ impl View {
                 chosen: self.chosen.clone(),
                 dir: self.dir.clone(),
                 trust: w.get_remember(),
+                auto_receive: w.get_remember() && w.get_auto_receive(),
             }));
             p.take();
         }
@@ -680,6 +874,9 @@ impl View {
                         i.b = "目录".into()
                     }
                 }
+                i.is_text = r.text.is_some();
+                i.can_requeue =
+                    (completed || r.send) && (i.is_text || !r.path.as_os_str().is_empty());
                 i.full = format!("{}\n{}", r.name, detail).into();
                 i.desc = detail.into();
                 if stable {
@@ -776,6 +973,17 @@ impl View {
                 self.cached_qr = key
             }
         }
+        w.set_multi(self.multi);
+        if w.get_modal().is_empty() {
+            let before = self.selected.len();
+            self.selected.retain(|id| net.peers.contains_key(id));
+            if before != self.selected.len() {
+                if self.multi {
+                    self.selected.clear();
+                }
+                self.status("有设备已离线，请重新选择接收设备");
+            }
+        }
         let mut entries: Vec<_> = net
             .peers
             .values()
@@ -797,18 +1005,29 @@ impl View {
                 );
                 r.full = format!("{} · {} · {}", a.device_name, a.platform, p.addr).into();
                 r.title = middle(&a.device_name, 12).into();
-                r.selected = self.selected == a.device_id;
+                r.selected = self.selected.contains(&a.device_id);
                 r
             })
             .collect();
         entries.sort_by_key(|r| r.title.clone());
-        if let Some(p) = net.peers.get(&self.selected) {
+        if self.selected.len() > 1 {
+            let names = self
+                .selected
+                .iter()
+                .filter_map(|id| net.peers.get(id))
+                .map(|p| p.a.device_name.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            w.set_target(format!("{} 台设备", self.selected.len()).into());
+            w.set_target_info(middle(&names, 15).into());
+            w.set_target_full(names.into());
+        } else if let Some(p) = self.selected.first().and_then(|id| net.peers.get(id)) {
             w.set_target(middle(&p.a.device_name, 10).into());
             w.set_target_info(
                 format!(
                     "{}   ·   {}",
                     p.addr,
-                    if cfg.trusted.contains_key(&self.selected) {
+                    if cfg.trusted.contains_key(&p.a.device_id) {
                         "已信任设备"
                     } else {
                         "发送前核对设备码"
@@ -818,7 +1037,6 @@ impl View {
             );
             w.set_target_full(format!("{} · {}", p.a.device_name, p.addr).into())
         } else {
-            self.selected.clear();
             w.set_target_full("".into());
             w.set_target("".into())
         }
@@ -831,7 +1049,20 @@ impl View {
             .trusted
             .iter()
             .map(|(k, (n, auto))| {
-                let mut r = item(k, n, &format!("设备码 {}", display_code(k)), "\u{e72e}");
+                let mut r = item(
+                    k,
+                    n,
+                    &format!(
+                        "{} · {}",
+                        display_code(k),
+                        if *auto {
+                            "自动接收"
+                        } else {
+                            "手动确认"
+                        }
+                    ),
+                    "\u{e72e}",
+                );
                 r.full = n.as_str().into();
                 r.a = if *auto {
                     "关闭自动接收"
@@ -877,7 +1108,11 @@ impl View {
                 .count();
             (count, if show_jobs { guard.clone() } else { Vec::new() })
         };
-        self.thumbnails.tick(w, &self.queue, active > 0);
+        if let Some(gallery) = &self.gallery {
+            gallery.tick(w);
+        }
+        self.thumbnails
+            .tick(w, &self.queue, active > 0 || self.gallery.is_some());
         if self.awake != (active > 0) {
             self.awake = active > 0;
             desktop::awake(self.awake)
@@ -891,12 +1126,12 @@ impl View {
                         Ok(())
                     }),
                     Event::Connected(res) => res.map(|p| {
-                        self.selected = p.a.device_id.clone();
+                        self.select_peer(&p.a.device_id, false);
                         self.app
                             .network
                             .get_lock()
                             .peers
-                            .insert(self.selected.clone(), p);
+                            .insert(p.a.device_id.clone(), p);
                         self.status("双向 TLS 连接成功，已选中设备");
                         w.set_page(0);
                     }),
@@ -1037,6 +1272,26 @@ impl View {
             .iter()
             .find(|j| j.uid == k)
             .cloned();
+        if n == 5 {
+            let text = if let Some(text) = r.text {
+                text
+            } else {
+                ensure!(!r.path.as_os_str().is_empty(), "文件路径不可用");
+                shown(&r.path)
+            };
+            arboard::Clipboard::new()?.set_text(text)?;
+            self.status("已复制到剪贴板");
+            return Ok(());
+        }
+        if n == 4 {
+            ensure!(
+                r.send
+                    || j.as_ref()
+                        .is_none_or(|job| *job.state.get_lock() == State::Done),
+                "接收完成后才能转发"
+            );
+            return self.requeue(w, r);
+        }
         if let Some(j) = j.filter(|task| *task.state.get_lock() != State::Done) {
             let st = j.state.get_lock().clone();
             if n == 0 {
@@ -1191,7 +1446,14 @@ impl View {
             }
             "text" => self.editor(w, self.message.clone().unwrap_or_default())?,
             "device" => {
-                self.selected = k.into();
+                self.select_peer(k, true);
+                self.sync(w)
+            }
+            "multi" => {
+                self.multi = !self.multi;
+                if !self.multi {
+                    self.selected.clear();
+                }
                 self.sync(w)
             }
             "refresh" => {
@@ -1210,9 +1472,38 @@ impl View {
                 )
             }
             "send" => self.start(w, false)?,
+            "photo" => {
+                if let Some(gallery) = &self.gallery {
+                    let key = gallery.current.clone();
+                    if n == 2 {
+                        let next = self
+                            .queue
+                            .iter()
+                            .filter(|s| s.meta.mime_type.starts_with("image/"))
+                            .map(|s| s.meta.id.clone())
+                            .collect::<Vec<_>>();
+                        let pos = next.iter().position(|s| s == &key).context("文件已移除")?;
+                        self.act(w, "queue", &key, 3)?;
+                        if next.len() > 1 {
+                            self.photo(w, &next[(pos + 1) % next.len()], 0)?;
+                        } else {
+                            self.act(w, "dismiss", "", 0)?;
+                        }
+                    } else {
+                        self.photo(w, &key, n)?
+                    }
+                }
+            }
             "queue" => {
                 if k == "text" && n == 0 {
                     self.editor(w, self.message.clone().unwrap_or_default())?
+                } else if n == 0
+                    && self
+                        .queue
+                        .iter()
+                        .any(|s| s.meta.id == k && s.meta.mime_type.starts_with("image/"))
+                {
+                    self.photo(w, k, 0)?
                 } else if n == 3 {
                     if k == "text" {
                         self.message = None;
@@ -1401,6 +1692,10 @@ impl View {
                 _ => {}
             },
             "dismiss" => {
+                if self.gallery.take().is_some() {
+                    w.set_preview(Image::default());
+                }
+                self.reviewing.clear();
                 if self.action == "incoming" {
                     self.answer(w, false)?
                 }
@@ -1452,7 +1747,14 @@ pub fn run() -> Result<()> {
     let has_tray = tray.is_some();
     let window = MainWindow::new()?;
     let w = &window;
+    let weak = w.as_weak();
+    w.on_sync_caption(move || {
+        if let Some(w) = weak.upgrade() {
+            sync_caption(&w);
+        }
+    });
     apply_contrast(w);
+    w.set_elevated(desktop::elevated());
     w.set_version(env!("CARGO_PKG_VERSION").into());
     w.set_mark(rgba(&art::logo(128), 128, 128));
     w.set_pin(display_code(&app.identity.pin).into());
@@ -1517,6 +1819,17 @@ pub fn run() -> Result<()> {
                 }
             }
             WindowEvent::KeyboardInput { event: e, .. } if e.state.is_pressed() && !e.repeat => {
+                if w.get_modal() == "gallery" {
+                    let step = match e.logical_key {
+                        Key::Named(NamedKey::ArrowLeft) => -1,
+                        Key::Named(NamedKey::ArrowRight) => 1,
+                        _ => 0,
+                    };
+                    if step != 0 {
+                        w.invoke_act("photo".into(), "".into(), step);
+                        return EventResult::PreventDefault;
+                    }
+                }
                 if w.get_modal().is_empty()
                     && ctrl
                     && matches!(&e.logical_key,Key::Character(c)if c.eq_ignore_ascii_case("v"))
@@ -1553,7 +1866,8 @@ pub fn run() -> Result<()> {
     let engine = app.clone();
     let worker = thread::spawn(move || lan::run(engine));
     if !background {
-        w.show()?
+        w.show()?;
+        apply_contrast(w);
     }
     let r = slint::run_event_loop_until_quit();
     timer.stop();
@@ -1646,6 +1960,7 @@ fn layout_test() -> Result<()> {
     w.set_qr(qr(&"01aabbcc".repeat(29))?);
     let win = w.as_weak();
     w.show()?;
+    sync_caption(&w);
     if std::env::args().any(|s| s == "--small") {
         w.window().set_size(slint::LogicalSize::new(910., 590.));
     }
@@ -1712,6 +2027,7 @@ fn layout_test() -> Result<()> {
                     "接收",
                 );
                 w.set_receiving(true);
+                w.set_can_auto(true);
                 w.set_selected_count(500);
                 w.set_space_ready(true);
                 w.set_space_status("可用 38.21 GB · 本批需写入 4.20 GB · 已预留 16 MB".into());
@@ -1761,6 +2077,7 @@ fn layout_test() -> Result<()> {
                 );
                 done.a = "打开".into();
                 done.b = "目录".into();
+                done.can_requeue = true;
                 w.set_records(rows(vec![record, done]));
             }
             8 => open_dialog(
@@ -1792,6 +2109,10 @@ fn layout_test() -> Result<()> {
                 assert!(approved.get(), "preview Enter shortcut");
                 w.set_modal("".into());
                 verify_models(&w).unwrap();
+                open_dialog(&w, "gallery", "图片预览   1 / 2", "示例.png · 12 KB", "");
+                w.set_preview(rgba(&art::logo(128), 128, 128));
+                w.set_photo_count(2);
+                w.invoke_reset_photo();
             }
             _ => {
                 let _ = slint::quit_event_loop();
@@ -1809,6 +2130,7 @@ fn verify_models(w: &MainWindow) -> Result<()> {
         .map(|i| Meta {
             id: i.to_string(),
             name: format!("照片_{i}.jpg"),
+            mime_type: "image/jpeg".into(),
             folder: "旅行".into(),
             size: 5000,
             ..Default::default()
@@ -1897,11 +2219,36 @@ fn verify_models(w: &MainWindow) -> Result<()> {
     ensure!(w.get_queue().row_data(0).unwrap().picture.size().width > 0);
     view.act(w, "queue", "109", 3)?;
     ensure!(w.get_queue().row_count() == 1999 && view.queue.len() == 1999);
+    let image_key = view.queue[0].meta.id.clone();
+    view.act(w, "queue", &image_key, 0)?;
+    ensure!(w.get_modal() == "gallery" && w.get_photo_count() == 1999);
+    for _ in 0..200 {
+        view.gallery.as_ref().unwrap().tick(w);
+        if w.get_photo_status().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    ensure!(w.get_preview().size().width > 0);
+    view.act(w, "photo", "", 1)?;
+    ensure!(view.gallery.as_ref().unwrap().current != image_key);
+    view.act(w, "photo", "", -1)?;
+    ensure!(view.gallery.as_ref().unwrap().current == image_key);
+    view.act(w, "photo", "", 2)?;
+    ensure!(view.queue.len() == 1998 && png.is_file());
+    view.act(w, "dismiss", "", 0)?;
+    ensure!(view.gallery.is_none());
+    view.multi = true;
+    view.select_peer("a", true);
+    view.select_peer("b", true);
+    ensure!(view.selected.len() == 2);
+    view.select_peer("a", true);
+    ensure!(view.selected == ["b"]);
     fs::remove_file(png)?;
     fs::write(
         "target/qa-model.log",
         format!(
-            "PASS: 2000 rows, selection model P95 {} us, active updates mean {elapsed} us; in-place changes, pause, thumbnail gate, delete, keyboard OK",
+            "PASS: 2000 rows, selection model P95 {} us, active updates mean {elapsed} us; in-place changes, pause, thumbnail gate, delete, keyboard, gallery, multi-select OK",
             times[189]
         ),
     )?;

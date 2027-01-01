@@ -6,7 +6,7 @@ $dest=Join-Path $PSScriptRoot 'target/LICENSES.txt'
 $writer=[IO.StreamWriter]::new($dest,$false,[Text.UTF8Encoding]::new($true))
 $seen=@{}
 try{
- $writer.WriteLine("极速互传 Windows 1.0.2 · Third-party components and license texts")
+ $writer.WriteLine("极速互传 Windows 1.0.4 · Third-party components and license texts")
  $writer.WriteLine("Slint is used under the Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0.")
  foreach($line in ($lines | Sort-Object -Unique)) {
   if($line -notmatch '^(\S+) v([^ |]+)\|([^(]*)'){continue}

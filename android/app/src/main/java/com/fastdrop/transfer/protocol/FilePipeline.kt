@@ -111,6 +111,7 @@ class FilePipeline(private val sink: PlatformFileSink) {
     private fun file(peer: String, meta: FileMeta) =
         File(dir, ("$peer|${meta.path}|${meta.digest}|${meta.size}").toByteArray().sha() + ".part")
     private val streams = PendingFiles(sink)
+    val verification get() = streams.verification
     private val receipts = Completions(sink)
     fun issued(peer: String, meta: FileMeta, batch: String, target: ReceiveTarget = sink.defaultTarget()) =
         receipts.matches(peer,meta,batch,sink.route(target,meta),verify = true)

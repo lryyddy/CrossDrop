@@ -13,6 +13,7 @@ import android.os.Build
 import com.fastdrop.transfer.protocol.SendableFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.util.UUID
 
@@ -25,8 +26,7 @@ data class InstalledAppItem(
     val isSystemApp: Boolean,
     val isSplitApk: Boolean,
     val splits: List<String>,
-    val splitCount: Int,
-    val iconBitmap: Bitmap?
+    val splitCount: Int
 ) {
     fun toSendableFile(): SendableFile {
         val safeName = appName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { packageName }
@@ -79,6 +79,7 @@ class InstalledAppsProvider(private val context: Context) {
             }
 
             packages.mapNotNull { pkg ->
+                ensureActive()
                 val appInfo = pkg.applicationInfo ?: return@mapNotNull null
                 val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
                 if (!includeSystemApps && isSystem) return@mapNotNull null
@@ -88,7 +89,6 @@ class InstalledAppsProvider(private val context: Context) {
 
                 val label = runCatching { pm.getApplicationLabel(appInfo).toString() }
                     .getOrDefault(pkg.packageName)
-                val icon = runCatching { drawableToBitmap(pm.getApplicationIcon(appInfo), 96) }.getOrNull()
                 val splitCount = appInfo.splitSourceDirs?.size ?: 0
 
                 InstalledAppItem(
@@ -100,11 +100,18 @@ class InstalledAppsProvider(private val context: Context) {
                     splits = appInfo.splitSourceDirs.orEmpty().toList(),
                     isSystemApp = isSystem,
                     isSplitApk = splitCount > 0,
-                    splitCount = splitCount,
-                    iconBitmap = icon
+                    splitCount = splitCount
                 )
             }.sortedBy { it.appName.lowercase() }
         }
+
+    private val iconDispatcher = Dispatchers.IO.limitedParallelism(3)
+
+    suspend fun loadIcon(packageName: String): Bitmap? = withContext(iconDispatcher) {
+        try {
+            drawableToBitmap(context.packageManager.getApplicationIcon(packageName), 96)
+        } catch (_: Exception) { null }
+    }
 
     private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
         if (drawable is BitmapDrawable && drawable.bitmap != null) {

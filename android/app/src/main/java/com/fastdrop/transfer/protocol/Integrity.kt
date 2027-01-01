@@ -59,7 +59,8 @@ internal class BlockLedger(private val file: File, offset: Long) {
 
 internal data class ValidPrefix(val bytes: Long, val boundary: String)
 
-internal fun verifyPrefix(sink: PlatformFileSink, item: PendingEntry, ledger: File): ValidPrefix {
+internal fun verifyPrefix(sink: PlatformFileSink, item: PendingEntry, ledger: File,
+                          progress: (Long) -> Unit = {}): ValidPrefix {
     // v1.2.4 only authenticated the last full block. Only a single-block
     // checkpoint can be upgraded without trusting unauthenticated data.
     if (!item.hasLedger) {
@@ -78,12 +79,14 @@ internal fun verifyPrefix(sink: PlatformFileSink, item: PendingEntry, ledger: Fi
             while (last.bytes < item.progress) {
                 try {
                     hashes.readFully(expected)
-                    readBlock(input,BLOCK_SIZE.toLong(),buf,digest)
                 } catch (_: EOFException) { break }
+                // Short provider reads may be temporary. Keep the last known checkpoint.
+                readBlock(input,BLOCK_SIZE.toLong(),buf,digest)
                 if (!MessageDigest.isEqual(expected,digest.digest())) break
                 val end = last.bytes + BLOCK_SIZE
                 if (end == item.progress && expected.hex() != item.boundary) break
                 last = ValidPrefix(end,expected.hex())
+                progress(end)
             }
         }
     }

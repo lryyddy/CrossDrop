@@ -369,6 +369,7 @@ impl App {
                     chosen: offer.files.iter().map(|m| m.id.clone()).collect(),
                     dir,
                     trust: false,
+                    auto_receive: false,
                 };
                 if let Some(answer) = self.register(&offer, &all, &mut inspected)? {
                     return Ok(answer);
@@ -384,7 +385,11 @@ impl App {
         let result = self
             .register(&offer, &d, plan.as_mut().unwrap())?
             .context("接收目录或可用空间已变化，请重新发送")?;
-        if d.trust && self.trust(&offer.sender_id, &offer.sender_name).is_err() {
+        if d.trust
+            && self
+                .remember_device(&offer.sender_id, &offer.sender_name, d.auto_receive)
+                .is_err()
+        {
             self.notify("已接收本次请求，但未能保存信任设置");
         }
         Ok(result)

@@ -1,20 +1,16 @@
 package com.fastdrop.transfer.ui
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -35,7 +31,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.fastdrop.transfer.platform.ActiveHotspotInfo
@@ -64,7 +59,7 @@ fun HotspotDirectTab(
     onDisconnectClient: () -> Unit,
     onGoPickFiles: () -> Unit
 ) {
-    val qrBitmap = remember(activeHotspot, directToken, sharedCount, port, deviceName, pin) {
+    val qrData = remember(activeHotspot, directToken, sharedCount, port, deviceName, pin) {
         if (activeHotspot != null && !directToken.isNullOrBlank()) {
             val payload = QrDirectPayload(
                 kind = "HOTSPOT_DIRECT",
@@ -78,17 +73,14 @@ fun HotspotDirectTab(
                 deviceName = deviceName,
                 fileCount = sharedCount, streaming = true
             )
-            QrCodeUtils.generateQrBitmap(QrCodeUtils.encodeDirectPayload(payload), 560)
+            QrCodeUtils.encodeDirectPayload(payload)
         } else {
             null
         }
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
+    val qrBitmap = rememberQrBitmap(QrSlot.HOTSPOT, qrData, 560)
+    TransferPanes(firstFraction = .50f, primary = {
         // Sender card: create local-only hotspot & show QR
         item {
             Card(
@@ -152,11 +144,7 @@ fun HotspotDirectTab(
                                         .background(Color.White)
                                         .padding(14.dp)
                                 ) {
-                                    Image(
-                                        bitmap = qrBitmap.asImageBitmap(),
-                                        contentDescription = "热点直连二维码",
-                                        modifier = Modifier.size(220.dp)
-                                    )
+                                    QrImage(qrBitmap, "热点直连二维码", qrSide(220.dp))
                                 }
                             }
                             Spacer(modifier = Modifier.height(10.dp))
@@ -204,8 +192,9 @@ fun HotspotDirectTab(
             }
         }
 
+    }) {
         // Receiver card: scan QR to auto-join hotspot and pull files
-        item {
+        item(key = "right:details") {
             Card(
                 shape = RoundedCornerShape(12.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)

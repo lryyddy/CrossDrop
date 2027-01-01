@@ -27,6 +27,16 @@ class TransferEngine(
     val deviceName = MutableStateFlow(initialDeviceName.take(60))
     val queuedFiles = MutableStateFlow<List<SendableFile>>(emptyList())
     val records = MutableStateFlow<List<TransferRecord>>(emptyList())
+    private val summary = MutableStateFlow(TransferSummary.from(emptyList()))
+    val overview = summary.asStateFlow()
+    private val activeCount = MutableStateFlow(0)
+    val activeTransfers = activeCount.asStateFlow()
+
+    private fun publish(rows: List<TransferRecord>, totals: TransferSummary = TransferSummary.from(rows)) {
+        summary.value = totals
+        activeCount.value = totals.active
+        records.value = rows
+    }
     val trustedDevices = MutableStateFlow<List<TrustedDevice>>(emptyList())
     val pendingOffer = MutableStateFlow<IncomingTransferOffer?>(null)
     val webPort = MutableStateFlow(0)
@@ -53,6 +63,7 @@ class TransferEngine(
     val diagnostic = MutableStateFlow("")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pipe = FilePipeline(fileSink)
+    val verification get() = pipe.verification
     private val expiry = Channel<Unit>(Channel.CONFLATED)
     private val garbage = Channel<Unit>(Channel.CONFLATED)
     private fun reschedule() { expiry.trySend(Unit) }
@@ -85,7 +96,7 @@ class TransferEngine(
                     if (it.active || it.status == TransferStatus.PAUSED) it.copy(status = TransferStatus.FAILED, speedBytesPerSec = 0, errorMessage = "上次传输已中断，重新选择原文件可续传")
                     else it
                 }
-                records.update { old -> old + loaded.take(100) }
+                synchronized(this@TransferEngine) { publish(records.value + loaded.take(100)) }
                 trustedDevices.value = persistenceStore.loadTrustedDevices().filter { it.deviceId.isPin() }
                 pipe.clean()
             } catch (_: Exception) { setBanner("历史记录读取失败") }
@@ -218,6 +229,11 @@ class TransferEngine(
         collectLater()
         reschedule()
     }
+    fun setAutoReceive(id: String, enabled: Boolean) {
+        trustedDevices.update { list -> list.map { if (it.deviceId == id) it.copy(autoReceive = enabled) else it } }
+        persist()
+    }
+
     fun removeTrustedDevice(id: String) {
         trustedDevices.update { all -> all.filterNot { it.deviceId == id } }
         persist()
@@ -242,8 +258,8 @@ class TransferEngine(
         if (added < files.size) setBanner("加入 $added 项，跳过 ${files.size - added} 项重复或超出上限的文件")
         return added
     }
-    fun removeQueuedFile(id: String) { queuedFiles.update { list -> list.filterNot { it.id == id } }; collectLater() }
-    fun clearQueuedFiles() { queuedFiles.value = emptyList(); collectLater() }
+    @Synchronized fun removeQueuedFile(id: String) { queuedFiles.update { list -> list.filterNot { it.id == id } }; collectLater() }
+    @Synchronized fun clearQueuedFiles() { queuedFiles.value = emptyList(); collectLater() }
     private fun releaseUnused() {
         val unused = synchronized(this) {
         val used = (queuedFiles.value + web()?.files.orEmpty() + share?.files.orEmpty()).mapTo(hashSetOf()) { it.id }
@@ -309,7 +325,8 @@ class TransferEngine(
             val (selection, trust) = answer.getNow(null) ?: return null
             if (selection != null && !web && trust && request.senderId.isPin()) {
                 trustedDevices.update { current ->
-                    (listOf(TrustedDevice(request.senderId, request.senderName, request.senderBrand)) +
+                    val enabled = selection.autoReceive || current.any { it.deviceId == request.senderId && it.autoReceive }
+                (listOf(TrustedDevice(request.senderId, request.senderName, request.senderBrand, autoReceive = enabled)) +
                         current.filterNot { it.deviceId == request.senderId }).take(100)
                 }
                 persist()
@@ -324,8 +341,10 @@ class TransferEngine(
         val next = transform(records.value)
         val open = next.filter { it.active }.mapTo(hashSetOf()) { it.sessionId }
         var retained = 0
-        val retryable = next.asSequence().filter { it.canRetry }.map { it.sessionId }.distinct().take(3).toSet()
-        val result = next.filter { it.retrying || it.sessionId in open || (it.canRetry && it.sessionId in retryable) || ++retained <= 120 }
+        // Keep the last three user selections, not just three of their destinations.
+        val retryable = next.asSequence().filter { it.canRetry }.map { it.sendGroup ?: it.sessionId }
+            .distinct().take(3).toSet()
+        val result = next.filter { it.retrying || it.sessionId in open || (it.canRetry && (it.sendGroup ?: it.sessionId) in retryable) || ++retained <= 120 }
         if (save) {
             val ids = result.mapTo(hashSetOf()) { it.id }
             retries.keys.removeIf { it !in ids }
@@ -334,7 +353,7 @@ class TransferEngine(
         }
         indices.clear()
         result.forEachIndexed { i,r -> indices[r.id] = i }
-        records.value = result
+        publish(result)
         if (save) { persist(); collectLater() }
         foreground()
     }
@@ -345,19 +364,15 @@ class TransferEngine(
         foreground()
     }
     @Synchronized private fun foreground() {
-        val all = records.value
-        val active = all.filter { it.active }
-        val busy = active.isNotEmpty() || controls.isNotEmpty() || verifications > 0
+        val totals = summary.value
+        val busy = totals.active > 0 || controls.isNotEmpty() || verifications > 0
         if (isBusyTransferring.value != busy) reschedule()
         isBusyTransferring.value = busy
         val msg = when {
-            verifications > 0 && active.isEmpty() -> "正在校验已接收的数据"
+            verifications > 0 && totals.active == 0 -> "正在校验已接收的数据"
             busy -> {
-                val batches = active.mapTo(hashSetOf()) { it.sessionId }
-                val items = all.filter { it.sessionId in batches && it.status != TransferStatus.SKIPPED }
-                val total = items.sumOf { it.totalBytes }.coerceAtLeast(1L)
-                val pct = (items.sumOf { it.transferredBytes }.toDouble() * 100 / total).toInt().coerceIn(0,100)
-                if (active.isEmpty()) "正在连接设备" else "传输中 · 剩余 ${active.size} 项 · $pct% · ${formatSpeed(active.sumOf { it.speedBytesPerSec })}"
+                val pct = (totals.done.toDouble() * 100 / totals.total.coerceAtLeast(1L)).toInt().coerceIn(0,100)
+                if (totals.active == 0) "正在连接设备" else "传输中 · 剩余 ${totals.active} 项 · $pct% · ${formatSpeed(totals.speed)}"
             }
             hotspotActive.value -> "临时热点已开启"
             webPortalEnabled.value -> "网页共享已开启 · 闲置 10 分钟后关闭"
@@ -380,7 +395,8 @@ class TransferEngine(
             return
         }
         // Batch membership stays stable until the last worker exits. Prune history only then.
-        records.value = list.toMutableList().apply { set(index,next) }
+        val rows = list.toMutableList().apply { set(index,next) }
+        if (next.active) publish(rows, summary.value.progress(row, next)) else publish(rows)
         if (System.nanoTime() - lastNotification > 750_000_000L) {
             lastNotification = System.nanoTime()
             if (save) persist()
@@ -565,10 +581,39 @@ class TransferEngine(
         return result
     }
 
+    // Pin the approved references before a concurrent queue edit can release them.
+    private class SendGroup {
+        val id = randomId()
+        val slots = kotlinx.coroutines.sync.Semaphore(3)
+    }
+
+    @Synchronized fun sendSelection(peer: PeerDevice, ids: List<String>) =
+        sendMany(listOf(peer), ids, null)
+
+    // Register every recipient's file references under one lock, before any
+    // fast receiver can clear the queue or release a shared temporary file.
+    @Synchronized fun sendMany(recipients: List<PeerDevice>, ids: List<String>, text: String?): Boolean {
+        val targets = recipients.distinctBy { it.deviceId }
+        val files = if (text == null) confirmedFiles(queuedFiles.value, ids) else emptyList()
+        if (targets.isEmpty() || targets.any { it.protocolVersion != PROTOCOL_VERSION || !it.deviceId.isPin() } ||
+            files == null || (text == null && files.isEmpty()) ||
+            (text != null && (text.isBlank() || text.toByteArray().size > MAX_TEXT))) {
+            setBanner("待发内容或设备已变化，请重新选择并确认发送")
+            return false
+        }
+        val group = if (targets.size > 1) SendGroup() else null
+        for (peer in targets) {
+            if (text == null) sendFiles(peer, files, socketFor(peer), group = group)
+            else sendText(peer, text, socketFor(peer), emptySet(), group)
+        }
+        return true
+    }
+
     fun sendQueuedFilesToPeer(peer: PeerDevice, socketFactory: SocketFactory? = null) =
         sendFiles(peer, queuedFiles.value, socketFactory ?: socketFor(peer))
     private fun sendFiles(peer: PeerDevice, files: List<SendableFile>, factory: SocketFactory?,
-                          receiptKey: String = randomId(), replacing: Set<String> = emptySet()) {
+                          receiptKey: String = randomId(), replacing: Set<String> = emptySet(),
+                          group: SendGroup? = null) {
         if (peer.protocolVersion != PROTOCOL_VERSION || files.isEmpty()) {
             releaseRetry(replacing)
             return setBanner(if (files.isEmpty()) "请先选择文件" else UPGRADE)
@@ -582,14 +627,16 @@ class TransferEngine(
             val id = work.getValue(file.id).id
             fileRefs[id] = file.id
             TransferRecord(id, batch, file.path, file.mimeType, peer.deviceName, TransferDirection.SEND,
-                file.size, batchSize = files.size, canPause = true)
+                file.size, batchSize = files.size, canPause = true,
+                sendGroup = group?.id, sourceUri = file.sourceKey.takeIf { it.startsWith("content://") })
         }
         put(rows,replacing) { ids ->
-            sendFiles(peer,files.filter { work.getValue(it.id).id in ids },factory,receiptKey,ids)
+            sendFiles(peer,files.filter { work.getValue(it.id).id in ids },factory,receiptKey,ids,group)
         }
         scope.launch {
             val sent = ConcurrentHashMap.newKeySet<String>()
             var error: Exception? = null
+            group?.slots?.acquire()
             try {
                 val metadata = linkedMapOf<String, FileMeta>()
                 for ((index, file) in files.withIndex()) {
@@ -645,8 +692,10 @@ class TransferEngine(
             } catch (e: Exception) {
                 error = e
             } finally {
-                if (sent.isNotEmpty() && autoClearQueueProvider())
+                group?.slots?.release()
+                if (sent.isNotEmpty() && autoClearQueueProvider()) synchronized(this@TransferEngine) {
                     queuedFiles.update { list -> list.filterNot { it.id in sent } }
+                }
                 collectLater()
                 val result = endBatch(control,peer.deviceName,true,work.values,error)
                 if (result.completed > 0) onTransferFinishedFeedback(false,result.message)
@@ -657,7 +706,8 @@ class TransferEngine(
     fun sendTextToPeer(peer: PeerDevice, text: String, factory: SocketFactory? = socketFor(peer)) =
         sendText(peer,text,factory,emptySet())
 
-    private fun sendText(peer: PeerDevice, text: String, factory: SocketFactory?, replacing: Set<String>) {
+    private fun sendText(peer: PeerDevice, text: String, factory: SocketFactory?, replacing: Set<String>,
+                         group: SendGroup? = null) {
         if (peer.protocolVersion != PROTOCOL_VERSION) return setBanner(UPGRADE)
         val n = text.toByteArray().size
         if (text.isBlank() || n > MAX_TEXT) return setBanner("文本为空或超过 128 KB")
@@ -665,9 +715,11 @@ class TransferEngine(
         val w = newWork(id)
         if (peer.streaming) w.session = BatchConnection()
         put(listOf(TransferRecord(id,id,"文本消息","text/plain",peer.deviceName,TransferDirection.SEND,
-            n.toLong(),textContent = text)),replacing) { ids -> sendText(peer,text,factory,ids) }
+            n.toLong(),textContent = text,sendGroup = group?.id)),replacing) { ids -> sendText(peer,text,factory,ids,group) }
         scope.launch {
+            group?.slots?.acquire()
             try {
+                w.check()
                 val response = client.prepare(peer, PrepareRequest(deviceId, deviceName.value, brand, emptyList(), n), w, factory)
                 require(response.accepted) { response.message }
                 startItem(w)
@@ -676,7 +728,7 @@ class TransferEngine(
                 setBanner("文本已发送")
                 onTransferFinishedFeedback(false, "发送成功")
             } catch (e: Exception) { failure(w, e) }
-            finally { w.session?.close() }
+            finally { group?.slots?.release(); w.session?.close() }
         }
     }
 
